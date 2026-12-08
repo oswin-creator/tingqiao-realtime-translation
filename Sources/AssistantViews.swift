@@ -25,33 +25,56 @@ struct AssistantButtons: View {
     private let presetMinutes = [5, 10, 15, 30, 60]
 
     var body: some View {
-        HStack(spacing: 6) {
-            ForEach([AssistantAction.answer, .explain], id: \.self) { action in
-                Button { model.askAssistant(action) } label: {
-                    Label(action.title, systemImage: action.icon)
-                        .font(.system(size: compact ? 11 : 12, weight: .semibold))
-                        .fixedSize()
-                        .padding(.horizontal, compact ? 8 : 9)
-                        .padding(.vertical, compact ? 5 : 7)
-                        .foregroundStyle(Palette.accent)
-                        .background(Palette.accent.opacity((action == .answer ? 0.12 : 0.06) * surfaceOpacity), in: RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(.plain).disabled(model.assistantBusy)
-                    .help(action == .answer ? "参考最近五分钟，逐个回答最近十五段里的问题" : "参考最近五分钟，解释最近十五段在讨论什么")
-            }
-            Button { customState.showing.toggle() } label: {
-                Label(AssistantAction.custom.title, systemImage: AssistantAction.custom.icon)
-                    .font(.system(size: compact ? 11 : 12, weight: .semibold))
-                    .fixedSize()
-                    .padding(.horizontal, compact ? 8 : 9)
-                    .padding(.vertical, compact ? 5 : 7)
-                    .foregroundStyle(Palette.accent)
-                    .background(Palette.accent.opacity(0.06 * surfaceOpacity), in: RoundedRectangle(cornerRadius: 8))
-            }.buttonStyle(.plain).disabled(model.assistantBusy)
-                .help("自选最近多少分钟的会议内容，并输入你想问的问题")
-                .popover(isPresented: $customState.showing, arrowEdge: .top) {
-                    customAskPopover
+        if compact {
+            HStack(spacing: 6) {
+                ForEach([AssistantAction.answer, .explain], id: \.self) { action in
+                    actionButton(action, fullWidth: false)
                 }
+                customButton(fullWidth: false)
+            }
+        } else {
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    ForEach([AssistantAction.answer, .explain], id: \.self) { action in
+                        actionButton(action, fullWidth: true)
+                    }
+                }
+                customButton(fullWidth: true)
+            }
         }
+    }
+
+    private func actionButton(_ action: AssistantAction, fullWidth: Bool) -> some View {
+        Button { model.askAssistant(action) } label: {
+            Label(action.title, systemImage: action.icon)
+                .font(.system(size: compact ? 11 : 12, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: !fullWidth, vertical: true)
+                .frame(maxWidth: fullWidth ? .infinity : nil)
+                .padding(.horizontal, compact ? 8 : 6)
+                .padding(.vertical, compact ? 5 : 7)
+                .foregroundStyle(Palette.accent)
+                .background(Palette.accent.opacity((action == .answer ? 0.12 : 0.06) * surfaceOpacity), in: RoundedRectangle(cornerRadius: 8))
+        }.buttonStyle(.plain).disabled(model.assistantBusy)
+            .help(action == .answer ? "参考最近五分钟，逐个回答最近十五段里的问题" : "参考最近五分钟，解释最近十五段在讨论什么")
+    }
+
+    private func customButton(fullWidth: Bool) -> some View {
+        Button { customState.showing.toggle() } label: {
+            Label(AssistantAction.custom.title, systemImage: AssistantAction.custom.icon)
+                .font(.system(size: compact ? 11 : 12, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: !fullWidth, vertical: true)
+                .frame(maxWidth: fullWidth ? .infinity : nil)
+                .padding(.horizontal, compact ? 8 : 6)
+                .padding(.vertical, compact ? 5 : 7)
+                .foregroundStyle(Palette.accent)
+                .background(Palette.accent.opacity(0.06 * surfaceOpacity), in: RoundedRectangle(cornerRadius: 8))
+        }.buttonStyle(.plain).disabled(model.assistantBusy)
+            .help("自选最近多少分钟的会议内容，并输入你想问的问题")
+            .popover(isPresented: $customState.showing, arrowEdge: .top) {
+                customAskPopover
+            }
     }
 
     private var customAskPopover: some View {

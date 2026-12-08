@@ -83,9 +83,9 @@ In online mode, TingQiao reads playback audio through ScreenCaptureKit and leave
 
 | Platform | Download | Requirements |
 | --- | --- | --- |
-| Mac | [TingQiao 0.2.60 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.60/TingQiao-macOS-arm64-0.2.60.dmg) | Apple silicon, macOS 14+ |
-| Android companion | [TingQiao Captions 0.3.6 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.60/TingQiao-Captions-Android-0.3.6.apk) | Android 8+ |
-| Integrity | [SHA-256 checksums](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.60/SHA256SUMS.txt) | Verify downloaded files |
+| Mac | [TingQiao 0.2.61 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.61/TingQiao-macOS-arm64-0.2.61.dmg) | Apple silicon, macOS 14+ |
+| Android companion | [TingQiao Captions 0.3.6 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.61/TingQiao-Captions-Android-0.3.6.apk) | Android 8+ |
+| Integrity | [SHA-256 checksums](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.61/SHA256SUMS.txt) | Verify downloaded files |
 
 Open the DMG and drag TingQiao to Applications. Install the APK on Android, or scan the Mac's Wi-Fi QR code with a phone camera and read captions directly in the browser. Mac and phone must share the same Wi-Fi for browser access.
 
@@ -93,13 +93,14 @@ The Mac preview uses a stable self-signed release identity and is not Apple-nota
 
 Local ASR weights are downloaded separately from the sources shown in settings. Each model can be removed individually.
 
-## What changed in 0.2.60
+## What changed in 0.2.61
 
-- Relaxed minimum window sizes (`720 × 500` main window, `420 × 165` floating window) with auto fit-to-screen clamping, collapsible compact icon sidebar on narrow windows, and scrollable right rail on shorter screens.
-- Includes all 0.2.59 features: Alibaba Cloud Bailian online ASR & LiveTranslate, direct provider links, two-stage refinement & translation, custom-window meeting assistant (1–180 min), and 200-caption pagination.
-- [Release notes](docs/RELEASE-0.2.60.md).
+- Fixed right-rail card overflow/clipping with a balanced two-row assistant button layout.
+- Fixed in-app auto-update so the app automatically closes sheets, exits cleanly, and relaunches into the new version after download.
+- Includes responsive small-screen window sizing (`720 × 500` min), Alibaba Cloud Bailian online ASR & LiveTranslate, two-stage refinement & translation, custom-window assistant, and 200-caption pagination.
+- [Release notes](docs/RELEASE-0.2.61.md).
 
-## Recognition models · 0.2.60
+## Recognition models · 0.2.61
 
 | Engine | Download | Installed | Language |
 | --- | --- | --- | --- |

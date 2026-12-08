@@ -1755,8 +1755,17 @@ final class AppModel: ObservableObject {
     }
     func installAppUpdate() {
         guard canInstallAppUpdate else { return }
-        appUpdates.install(canInstall: { [weak self] in self?.canInstallAppUpdate == true }) {
-            NSApplication.shared.terminate(nil)
+        appUpdates.install(canInstall: { [weak self] in self?.canInstallAppUpdate == true }) { [weak self] in
+            Task { @MainActor in
+                for window in NSApplication.shared.windows {
+                    for sheet in window.sheets { window.endSheet(sheet) }
+                }
+                await self?.shutdown()
+                NSApplication.shared.terminate(nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    exit(0)
+                }
+            }
         }
     }
     func waitForPipelineRecovery() async { await pipelineRecovery?.value }

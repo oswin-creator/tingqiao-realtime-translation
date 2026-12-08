@@ -37,6 +37,8 @@ private struct AppUpdateView: View {
             }
             if updates.checking {
                 HStack(spacing: 10) { ProgressView().controlSize(.small); Text("正在检查 GitHub 最新版本…") }
+            } else if updates.restarting {
+                HStack(spacing: 10) { ProgressView().controlSize(.small); Text("更新已就绪，正在关闭并重新打开听桥…") }
             } else if updates.preparing {
                 HStack(spacing: 10) { ProgressView().controlSize(.small); Text("正在校验安装包，随后重开听桥…") }
             } else if updates.downloading {
@@ -65,12 +67,13 @@ private struct AppUpdateView: View {
                 Text("来源：GitHub · oswin-creator").font(.system(size: 10)).foregroundStyle(Palette.muted)
                 Spacer()
                 Button(updates.downloading ? "取消下载" : "关闭") { updates.cancel(); dismiss() }
-                    .keyboardShortcut(.cancelAction).disabled(updates.preparing)
+                    .keyboardShortcut(.cancelAction).disabled(updates.preparing || updates.restarting)
                 if updates.offer != nil && !updates.busy {
                     Button("下载并更新") { model.installAppUpdate() }
                         .buttonStyle(.borderedProminent).tint(Palette.accent).disabled(!model.canInstallAppUpdate)
                 }
             }
         }.padding(28).frame(width: 450).foregroundStyle(Palette.ink).background(.white).preferredColorScheme(.light)
+            .onChange(of: updates.restarting) { _, restarting in if restarting { dismiss() } }
     }
 }

@@ -107,13 +107,14 @@ struct AppUpdatePackage: Sendable {
     @Published var checking = false
     @Published var downloading = false
     @Published var preparing = false
+    @Published var restarting = false
     @Published var offer: AppUpdateOffer?
     @Published var progress: Double = 0
     @Published var received: Int64 = 0
     @Published var message = ""
     private var operation: Task<Void, Never>?
     private var session: URLSession?
-    var busy: Bool { checking || downloading || preparing }
+    var busy: Bool { checking || downloading || preparing || restarting }
     static var currentVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0" }
     func check() {
         guard !busy else { return }
@@ -174,11 +175,12 @@ struct AppUpdatePackage: Sendable {
                 guard canInstall() else { throw BridgeError("请结束收音和当前任务后再安装更新。", retryable: false) }
                 try ready.launch(parent: ProcessInfo.processInfo.processIdentifier)
                 handedOff = true
+                restarting = true
                 onPrepared()
             } catch is CancellationError { message = "下载已取消。" }
             catch let error as URLError where error.code == .cancelled { message = "下载已取消。" }
             catch { message = error.localizedDescription }
         }
     }
-    func cancel() { guard !preparing else { return }; operation?.cancel(); session?.invalidateAndCancel() }
+    func cancel() { guard !preparing && !restarting else { return }; operation?.cancel(); session?.invalidateAndCancel() }
 }

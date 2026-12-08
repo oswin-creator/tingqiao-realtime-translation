@@ -84,9 +84,9 @@ Apple 识别范围取决于系统和语言资源。在「翻译设置 → 语音
 
 | 平台 | 下载文件 | 系统要求 |
 | --- | --- | --- |
-| Mac | [听桥 0.2.60 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.60/TingQiao-macOS-arm64-0.2.60.dmg) | Apple 芯片，macOS 14+ |
-| 安卓随身字幕 | [听桥字幕 0.3.6 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.60/TingQiao-Captions-Android-0.3.6.apk) | Android 8+ |
-| 文件校验 | [SHA-256 校验值](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.60/SHA256SUMS.txt) | 可用于核对下载完整性 |
+| Mac | [听桥 0.2.61 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.61/TingQiao-macOS-arm64-0.2.61.dmg) | Apple 芯片，macOS 14+ |
+| 安卓随身字幕 | [听桥字幕 0.3.6 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.61/TingQiao-Captions-Android-0.3.6.apk) | Android 8+ |
+| 文件校验 | [SHA-256 校验值](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.61/SHA256SUMS.txt) | 可用于核对下载完整性 |
 
 Mac 打开 DMG，把听桥拖进「应用程序」。安卓下载 APK 安装。也可以让手机与电脑连接同一个 Wi-Fi，用手机相机扫描 Mac 二维码，在浏览器直接看字幕，无需下载 App。
 
@@ -94,13 +94,14 @@ Mac 测试包使用固定自签名证书，尚未经过 Apple 公证，首次打
 
 本地识别模型在 App 中按需单独下载，每个模型都可单独移除。
 
-## 0.2.60 更新
+## 0.2.61 更新
 
-- 适配小屏与低分辨率 MacBook：主窗口最小尺寸放宽至 `720 × 500`、悬浮窗放宽至 `420 × 165`，首次启动自动适配屏幕可见区域；窄屏自动折叠侧边栏为图标栏，矮屏支持右侧栏纵向滚动。
-- 包含 0.2.59 全部功能：阿里云百炼在线识别与实时翻译、服务商网页直达、两段式整句优化与翻译、会议助手「自由提问」以及 200 条分页加载。
-- [查看发布说明](docs/RELEASE-0.2.60.md)。
+- 修复右侧功能栏因助手按钮撑宽导致的右边缘裁切问题，调整为两行等宽对齐布局。
+- 修复应用内「检查更新」下载后不自动退出的问题，下载校验完成后自动关闭并重新打开新版本。
+- 包含小屏自适应窗口（最小 `720 × 500`）、阿里云百炼在线识别与实时翻译、两段式整句优化与翻译、会议助手「自由提问」以及 200 条分页加载。
+- [查看发布说明](docs/RELEASE-0.2.61.md)。
 
-## 识别模型 · 0.2.60
+## 识别模型 · 0.2.61
 
 | 引擎 | 下载大小 | 安装后 | 语言 |
 | --- | --- | --- | --- |

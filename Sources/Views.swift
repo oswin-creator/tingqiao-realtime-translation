@@ -305,7 +305,7 @@ struct MeetingView: View {
                     AssistantReplyRegion(presentation: model.assistantPresentation, compact: layout.density < 0.4)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 ScrollView(.vertical, showsIndicators: false) {
-                    rail
+                    rail.frame(width: layout.railWidth)
                 }.frame(width: layout.railWidth)
             }.frame(maxHeight: .infinity)
             controlBar
