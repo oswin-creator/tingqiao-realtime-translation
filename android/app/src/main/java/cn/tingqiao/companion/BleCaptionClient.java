@@ -213,6 +213,11 @@ public final class BleCaptionClient {
         enqueue("QA:"+(answer?"A:":"E:")+id);
         return true;
     }
+    public boolean requestMore(int limit){
+        if(!authenticated || gatt==null || control==null || limit<200 || writes.size()>30)return false;
+        enqueue("MORE:"+limit);
+        return true;
+    }
     private final Runnable watchdog=new Runnable(){public void run(){
         if(destroyed)return;
         if(wanted && writing && System.currentTimeMillis()-writeStartedAt>12000){retry("蓝牙确认超时");}

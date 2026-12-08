@@ -35,10 +35,12 @@ final class CaptionPanel: NSPanel {
 struct CaptionScrollObserver: NSViewRepresentable {
     var followsLatest: Bool
     var captions: [Caption]
+    var hasMore: Bool = false
+    var onNearTop: (() -> Void)? = nil
     var onFollowChanged: (Bool) -> Void
     func makeNSView(context: Context) -> Probe { Probe() }
     func updateNSView(_ view: Probe, context: Context) {
-        view.configure(follow: followsLatest, captions: captions, onFollowChanged: onFollowChanged)
+        view.configure(follow: followsLatest, captions: captions, hasMore: hasMore, onNearTop: onNearTop, onFollowChanged: onFollowChanged)
     }
     static func dismantleNSView(_ view: Probe, coordinator: ()) { view.detach() }
 
@@ -50,17 +52,23 @@ struct CaptionScrollObserver: NSViewRepresentable {
         private var pending: DispatchWorkItem?
         private var gestureEnd: DispatchWorkItem?
         private var onFollowChanged: ((Bool) -> Void)?
+        private var onNearTop: (() -> Void)?
         private var following = true
         private var requestedFollow = true
+        private var hasMore = false
         private var manualPause = false
         private var gestureActive = false
         private var lastCaptions: [Caption] = []
         private var viewportSize = NSSize.zero
         private var documentSize = NSSize.zero
         private var corrections = 0
+        private var lastLoadMoreAt: TimeInterval = 0
+        private var prependAnchorHeight: CGFloat?
 
-        func configure(follow: Bool, captions: [Caption], onFollowChanged: @escaping (Bool) -> Void) {
+        func configure(follow: Bool, captions: [Caption], hasMore: Bool = false, onNearTop: (() -> Void)? = nil, onFollowChanged: @escaping (Bool) -> Void) {
             self.onFollowChanged = onFollowChanged
+            self.hasMore = hasMore
+            self.onNearTop = onNearTop
             if !follow { manualPause = false }
             if follow != requestedFollow {
                 requestedFollow = follow
@@ -88,6 +96,8 @@ struct CaptionScrollObserver: NSViewRepresentable {
                     document.postsFrameChangedNotifications = true
                     tokens.append(center.addObserver(forName: NSView.frameDidChangeNotification, object: document, queue: .main) { [weak self] _ in self?.documentChanged() })
                 }
+                enclosing.contentView.postsBoundsChangedNotifications = true
+                tokens.append(center.addObserver(forName: NSView.boundsDidChangeNotification, object: enclosing.contentView, queue: .main) { [weak self] _ in self?.checkNearTop() })
                 wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                     guard let self, let scroll = self.scroll, event.window === scroll.window,
                           scroll.bounds.contains(scroll.convert(event.locationInWindow, from: nil)) else { return event }
@@ -124,9 +134,29 @@ struct CaptionScrollObserver: NSViewRepresentable {
             let distance = document.isFlipped ? document.bounds.maxY-visible.maxY : visible.minY-document.bounds.minY
             return distance <= 36
         }
+        private func checkNearTop() {
+            guard !following, hasMore, let onNearTop, let scroll, let document else { return }
+            let visible = scroll.documentVisibleRect
+            let distanceFromTop = document.isFlipped ? visible.minY - document.bounds.minY : document.bounds.maxY - visible.maxY
+            guard distanceFromTop <= 80 else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastLoadMoreAt >= 0.3 else { return }
+            lastLoadMoreAt = now
+            prependAnchorHeight = document.bounds.height
+            onNearTop()
+        }
         private func documentChanged() {
             guard let document, document.frame.size != documentSize else { return }
-            documentSize = document.frame.size
+            let newSize = document.frame.size
+            if !following, let oldHeight = prependAnchorHeight, newSize.height > oldHeight + 1, let scroll {
+                prependAnchorHeight = nil
+                let delta = newSize.height - oldHeight
+                let clip = scroll.contentView
+                let targetY = document.isFlipped ? clip.bounds.minY + delta : max(document.bounds.minY, clip.bounds.minY)
+                clip.scroll(to: NSPoint(x: clip.bounds.minX, y: targetY))
+                scroll.reflectScrolledClipView(clip)
+            }
+            documentSize = newSize
             schedule()
         }
         private func schedule() {
@@ -158,11 +188,13 @@ struct CaptionScrollObserver: NSViewRepresentable {
 struct CaptionScroll<Content: View>: View {
     @Binding var followsLatest: Bool
     let captions: [Caption]
+    var hasMore: Bool = false
+    var onNearTop: (() -> Void)? = nil
     @ViewBuilder var content: Content
 
     var body: some View {
         ScrollView {
-            content.background(CaptionScrollObserver(followsLatest: followsLatest, captions: captions) { follow in
+            content.background(CaptionScrollObserver(followsLatest: followsLatest, captions: captions, hasMore: hasMore, onNearTop: onNearTop) { follow in
                 if followsLatest != follow { followsLatest = follow }
             })
         }
@@ -209,20 +241,19 @@ struct FloatingCaptions: View {
                 AssistantButtons(model: model, compact: true)
             }.padding(.horizontal, 13).padding(.vertical, 4)
             Divider().overlay(Palette.line).opacity(model.settings.floatingOpacity)
-            if model.allCaptions.isEmpty {
+            if model.floatingCaptions.isEmpty {
                 Text("等待下一句对话…").foregroundStyle(Palette.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                CaptionScroll(followsLatest: $model.floatingFollowsLatest, captions: model.allCaptions) {
+                CaptionScroll(followsLatest: $model.floatingFollowsLatest, captions: model.floatingCaptions,
+                              hasMore: model.hasMoreFloatingCaptions, onNearTop: { model.loadMoreFloatingCaptions() }) {
                     LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(model.allCaptions) { caption in
-                            VStack(alignment: .leading, spacing: 4) {
-                                if !caption.original.isEmpty && (model.settings.showOriginal || caption.isDraft == true || caption.translated.isEmpty) {
-                                    Text(caption.original).font(.system(size: max(11, model.settings.floatingFontSize * 0.62))).foregroundStyle(Palette.muted)
-                                }
-                                Text(caption.displayText)
-                                    .font(.system(size: model.settings.floatingFontSize, weight: .medium)).foregroundStyle(Palette.ink)
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 7)
-                                .background(.white.opacity(0.78 * model.settings.floatingOpacity), in: RoundedRectangle(cornerRadius: 10)).textSelection(.enabled)
+                        if model.hasMoreFloatingCaptions {
+                            Button("向上滚动或点击加载更早 200 条") { model.loadMoreFloatingCaptions() }
+                                .buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(Palette.muted)
+                                .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 2)
+                        }
+                        ForEach(model.floatingCaptions) { caption in
+                            floatingCard(caption)
                         }
                     }.padding(10)
                 }
@@ -232,6 +263,22 @@ struct FloatingCaptions: View {
             .environment(\.captionSurfaceOpacity, model.settings.floatingOpacity)
             .clipShape(RoundedRectangle(cornerRadius: 12))
             .ignoresSafeArea(.container, edges: .top).preferredColorScheme(.light)
+    }
+    @ViewBuilder
+    private func floatingCard(_ caption: Caption) -> some View {
+        let card = VStack(alignment: .leading, spacing: 4) {
+            if !caption.original.isEmpty && (model.settings.showOriginal || caption.isDraft == true || caption.translated.isEmpty) {
+                Text(caption.original).font(.system(size: max(11, model.settings.floatingFontSize * 0.62))).foregroundStyle(Palette.muted)
+            }
+            Text(caption.displayText)
+                .font(.system(size: model.settings.floatingFontSize, weight: .medium)).foregroundStyle(Palette.ink)
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 7)
+            .background(.white.opacity(0.78 * model.settings.floatingOpacity), in: RoundedRectangle(cornerRadius: 10))
+        if caption.isDraft == true || caption.isProvisional == true {
+            card
+        } else {
+            card.textSelection(.enabled)
+        }
     }
     private func changeFont(_ delta: Double) {
         model.settings.floatingFontSize = min(48, max(12, model.settings.floatingFontSize + delta))

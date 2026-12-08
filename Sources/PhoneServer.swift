@@ -9,12 +9,16 @@ struct PhoneSnapshot: Codable {
     var captions: [Caption]
     var pending: Int
     var assistant: AssistantReply? = nil
+    var totalCount: Int? = nil
+    var hasMore: Bool? = nil
 }
 
 final class PhoneServer {
     private let queue = DispatchQueue(label: "cn.tingqiao.phone")
     private var listener: NWListener?
     private var connections: [UUID: NWConnection] = [:]
+    private var latestSnapshot: PhoneSnapshot?
+    private var allCaptions: [Caption] = []
     private var snapshot = Data("{}".utf8)
     private var token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     private var html: Data
@@ -55,9 +59,24 @@ final class PhoneServer {
             self.assistantReplies.removeAll(); self.assistantOrder.removeAll()
         }
     }
-    func publish(_ value: PhoneSnapshot) {
+    func publish(_ value: PhoneSnapshot, allCaptions: [Caption]? = nil) {
+        let full = allCaptions ?? value.captions
         guard let data = try? JSONEncoder().encode(value) else { return }
-        queue.async { self.snapshot = data }
+        queue.async {
+            self.latestSnapshot = value
+            self.allCaptions = full
+            self.snapshot = data
+        }
+    }
+    private func encodedState(limit: Int?) -> Data {
+        guard let limit, let base = latestSnapshot else { return snapshot }
+        let clamped = max(1, min(limit, max(200, allCaptions.count)))
+        let slice = Array(allCaptions.suffix(clamped))
+        var page = base
+        page.captions = slice
+        page.totalCount = allCaptions.count
+        page.hasMore = allCaptions.count > slice.count
+        return (try? JSONEncoder().encode(page)) ?? snapshot
     }
     func pairingURL(port: UInt16) -> String {
         queue.sync { "http://\(Self.localAddress()):\(port)/#\(token)" }
@@ -79,14 +98,30 @@ final class PhoneServer {
             var buffer = accumulated
             if let chunk { buffer.append(chunk) }
             guard buffer.count <= 16384 else { connection.cancel(); return }
-            if let request = String(data: buffer, encoding: .utf8), request.contains("\r\n\r\n") {
-                self.respond(connection, request: request)
-            } else if complete || error != nil { connection.cancel() }
+            let separator = Data("\r\n\r\n".utf8)
+            if let range = buffer.range(of: separator),
+               let headerText = String(data: buffer[..<range.lowerBound], encoding: .utf8) {
+                var contentLength = 0
+                for line in headerText.components(separatedBy: "\r\n").dropFirst() {
+                    if let colon = line.firstIndex(of: ":"),
+                       String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased() == "content-length",
+                       let parsed = Int(String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)),
+                       parsed > 0 {
+                        contentLength = parsed
+                    }
+                }
+                let bodyData = Data(buffer[range.upperBound...])
+                if bodyData.count >= contentLength {
+                    self.respond(connection, headerText: headerText, body: bodyData.prefix(contentLength))
+                    return
+                }
+            }
+            if complete || error != nil { connection.cancel() }
             else { self.receive(connection, accumulated: buffer) }
         }
     }
-    private func respond(_ connection: NWConnection, request: String) {
-        let lines = request.components(separatedBy: "\r\n")
+    private func respond(_ connection: NWConnection, headerText: String, body: Data) {
+        let lines = headerText.components(separatedBy: "\r\n")
         let first = lines.first?.split(separator: " ") ?? []
         guard first.count == 3, first[0] == "GET" || first[0] == "POST" else { send(connection, code: "405 Method Not Allowed", type: "text/plain", body: Data()); return }
         var headers: [String: String] = [:]
@@ -99,28 +134,50 @@ final class PhoneServer {
         if let origin = headers["origin"], origin != "http://\(headers["host"] ?? "")" { send(connection, code: "403 Forbidden", type: "text/plain", body: Data()); return }
         if first[1].hasPrefix("/api/assistant/") {
             guard headers["x-pairing-token"] == token else { send(connection, code: "401 Unauthorized", type: "text/plain", body: Data()); return }
-            respondToAssistant(connection, method: first[0], path: first[1])
+            respondToAssistant(connection, method: first[0], path: first[1], body: body)
             return
         }
         guard first[0] == "GET" else { send(connection, code: "405 Method Not Allowed", type: "text/plain", body: Data()); return }
-        switch first[1] {
+        let rawPath = String(first[1])
+        let parts = rawPath.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let route = parts[0]
+        switch route {
         case "/", "/index.html": send(connection, code: "200 OK", type: "text/html; charset=utf-8", body: html)
         case "/api/state":
             guard headers["x-pairing-token"] == token else { send(connection, code: "401 Unauthorized", type: "application/json", body: Data("{\"error\":\"配对已失效，请重新扫码\"}".utf8)); return }
-            send(connection, code: "200 OK", type: "application/json; charset=utf-8", body: snapshot)
+            var limit: Int? = nil
+            if parts.count == 2 {
+                for pair in parts[1].split(separator: "&") {
+                    let kv = pair.split(separator: "=", maxSplits: 1)
+                    if kv.count == 2, kv[0] == "limit", let value = Int(kv[1]), value > 0 { limit = value }
+                }
+            }
+            send(connection, code: "200 OK", type: "application/json; charset=utf-8", body: encodedState(limit: limit))
         default: send(connection, code: "404 Not Found", type: "text/plain", body: Data())
         }
     }
 
-    private func respondToAssistant(_ connection: NWConnection, method: Substring, path: Substring) {
+    private func respondToAssistant(_ connection: NWConnection, method: Substring, path: Substring, body: Data) {
         let parts = path.split(separator: "/")
         if method == "GET", parts.count == 3, let reply = assistantReplies[String(parts[2])],
            let data = try? JSONEncoder().encode(reply) {
             send(connection, code: "200 OK", type: "application/json", body: data)
             return
         }
+        var minutes: Int? = nil
+        var question: String? = nil
+        if method == "POST", parts.count == 4, parts[2] == "custom" {
+            struct CustomBody: Decodable { var minutes: Int?; var question: String }
+            guard let parsed = try? JSONDecoder().decode(CustomBody.self, from: body),
+                  !parsed.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                send(connection, code: "400 Bad Request", type: "text/plain", body: Data())
+                return
+            }
+            minutes = parsed.minutes ?? 10
+            question = parsed.question
+        }
         guard method == "POST", parts.count == 4,
-              let request = AssistantRequest(action: String(parts[2]), id: String(parts[3])),
+              let request = AssistantRequest(action: String(parts[2]), id: String(parts[3]), minutes: minutes, question: question),
               let onAssistantRequest else { send(connection, code: "404 Not Found", type: "text/plain", body: Data()); return }
         if assistantReplies[request.id] == nil {
             if assistantOrder.count >= 32, let index = assistantOrder.firstIndex(where: { assistantReplies[$0]?.state != .waiting }) {

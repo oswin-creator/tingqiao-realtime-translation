@@ -13,7 +13,7 @@ struct LocalModelControls: View {
                 Text(installed ? "已安装 · \(item.installedSize)" : busy ? (model.modelDownloadCanCancel ? "正在下载" : "正在准备") : "待下载 · \(item.downloadSize)")
                     .font(.system(size: 12, weight: .medium))
                 Spacer(minLength: 0)
-                Text(item.engine == .whisperKomix ? "韩语专用" : "多语言")
+                Text("多语言")
                     .font(.system(size: 10, weight: .medium)).foregroundStyle(Palette.accent)
                     .padding(.horizontal, 9).padding(.vertical, 5).background(Palette.accent.opacity(0.07), in: Capsule())
             }

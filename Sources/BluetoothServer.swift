@@ -11,6 +11,7 @@ final class BluetoothCaptionServer: NSObject, CBPeripheralManagerDelegate {
     private var stream = UUID().uuidString
     private var sequence: UInt32 = 0
     private var snapshot = PhoneSnapshot(status: "准备就绪", running: false, captions: [], pending: 0)
+    private var allCaptions: [Caption] = []
     private var timer: DispatchSourceTimer?
     private var failedAuthentications = 0
     private var failedSince = Date()
@@ -31,6 +32,7 @@ final class BluetoothCaptionServer: NSObject, CBPeripheralManagerDelegate {
         var retries = 0
         var assistant: AssistantReply?
         var assistantRequests: [String] = []
+        var captionLimit = 200
         init(_ central: CBCentral) { self.central = central }
     }
     private var clients: [UUID: Client] = [:]
@@ -66,7 +68,13 @@ final class BluetoothCaptionServer: NSObject, CBPeripheralManagerDelegate {
             report("蓝牙字幕未开启")
         }
     }
-    func publish(_ snapshot: PhoneSnapshot) { queue.async { self.snapshot = snapshot; self.sendPending() } }
+    func publish(_ snapshot: PhoneSnapshot, allCaptions: [Caption]? = nil) {
+        queue.async {
+            self.snapshot = snapshot
+            self.allCaptions = allCaptions ?? snapshot.captions
+            self.sendPending()
+        }
+    }
     private func report(_ status: String) { onState?(status, clients.values.filter(\.authorized).count) }
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
         guard enabled else { return }
@@ -135,7 +143,10 @@ final class BluetoothCaptionServer: NSObject, CBPeripheralManagerDelegate {
             } else if client.authorized, command == "PING" {
                 peripheral.respond(to: request, withResult: .success)
             } else if client.authorized, command == "SYNC" {
-                client.previous = nil; client.frames = []; client.waitingSince = nil; client.retries = 0
+                client.previous = nil; client.frames = []; client.waitingSince = nil; client.retries = 0; client.captionLimit = 200
+                peripheral.respond(to: request, withResult: .success); sendPending()
+            } else if client.authorized, let limit = BluetoothWire.moreLimit(command) {
+                client.captionLimit = max(client.captionLimit, limit)
                 peripheral.respond(to: request, withResult: .success); sendPending()
             } else if client.authorized, let assistant = BluetoothWire.assistantRequest(command), let onAssistantRequest {
                 peripheral.respond(to: request, withResult: .success)
@@ -181,6 +192,11 @@ final class BluetoothCaptionServer: NSObject, CBPeripheralManagerDelegate {
             if client.frames.isEmpty {
                 sequence &+= 1
                 var latest = snapshot
+                let sourceCaptions = allCaptions.isEmpty ? snapshot.captions : allCaptions
+                let slice = Array(sourceCaptions.suffix(client.captionLimit))
+                latest.captions = slice
+                latest.totalCount = sourceCaptions.count
+                latest.hasMore = sourceCaptions.count > slice.count
                 latest.assistant = client.assistant
                 guard var update = BluetoothWire.update(previous: client.previous, latest: latest, stream: stream, message: sequence) else { continue }
                 if client.previous == nil {

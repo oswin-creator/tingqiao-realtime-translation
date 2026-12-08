@@ -41,9 +41,13 @@ xcrun swiftc -swift-version 5 -O -parse-as-library -module-cache-path "$project_
 "$project_dir/build/tests/WindowResizeTests"
 
 xcrun swiftc -swift-version 5 -O -parse-as-library -module-cache-path "$project_dir/build/module-cache" \
-    "$project_dir"/Sources/{Models,LocalModels,ModelDownloader,Diagnostics,SpokenModels,SpokenSynthesis,SpokenOutput,SpokenPlayback}.swift \
+    "$project_dir"/Sources/{Models,LocalModels,ModelDownloader,Diagnostics,SpokenModels,SpokenSynthesis,SystemSpokenSynthesis,SpokenOutput,SpokenPlayback}.swift \
     "$project_dir/Tests/SpokenPlaybackTests.swift" -o "$project_dir/build/tests/SpokenPlaybackTests"
 "$project_dir/build/tests/SpokenPlaybackTests"
+
+xcrun swiftc -swift-version 5 -O -parse-as-library -module-cache-path "$project_dir/build/module-cache" \
+    "${sources[@]}" "$project_dir/Tests/RealtimeAndSystemSpeechTests.swift" -o "$project_dir/build/tests/RealtimeAndSystemSpeechTests"
+"$project_dir/build/tests/RealtimeAndSystemSpeechTests"
 
 xcrun swiftc -swift-version 5 -O -parse-as-library -module-cache-path "$project_dir/build/module-cache" \
     "${sources[@]}" "$project_dir/Tests/LiveCaptionRenderTests.swift" -o "$project_dir/build/tests/LiveCaptionRenderTests"

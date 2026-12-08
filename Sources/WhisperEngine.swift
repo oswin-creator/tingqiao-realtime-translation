@@ -84,12 +84,6 @@ final class WhisperEngine: @unchecked Sendable {
         if running { stop() }
         guard let descriptor = LocalModel.find(engine) else { throw BridgeError("请选择本机识别模型。", retryable: false) }
         let model = modelOverride ?? descriptor.fileURL
-        if modelOverride == nil, engine == .whisperKomix {
-            guard let template = Bundle.main.url(forResource: "whisper-medium-vocab", withExtension: "bin") else {
-                throw BridgeError("当前安装缺少 KomixV2 编码表，请使用完整安装包。", retryable: false)
-            }
-            try LocalModelFiles.repairKomixVocabulary(descriptor, template: template)
-        }
         guard modelOverride != nil ? FileManager.default.fileExists(atPath: model.path) : LocalModelFiles.installed(descriptor) else {
             throw BridgeError("请先在语音识别设置中下载或导入 \(engine.rawValue)。", retryable: false)
         }

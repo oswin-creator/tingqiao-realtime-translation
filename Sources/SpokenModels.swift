@@ -1,14 +1,16 @@
 import Foundation
 import Combine
+import AVFoundation
 
 enum SpokenEngine: String, CaseIterable, Codable, Identifiable, Sendable {
-    case kokoro, melo, meloKO, qwen, qwen17
-    static let allCases: [Self] = [.melo, .qwen, .qwen17]
+    case kokoro, melo, meloKO, qwen, qwen17, system
+    static let allCases: [Self] = [.melo, .qwen, .qwen17, .system]
     static let assets: [Self] = [.melo, .meloKO, .qwen, .qwen17]
     var id: Self { self }
     var isQwen: Bool { self == .qwen || self == .qwen17 }
     var isMelo: Bool { self == .melo || self == .meloKO }
-    var components: [Self] { self == .melo ? [.melo, .meloKO] : [self] }
+    var isSystem: Bool { self == .system }
+    var components: [Self] { self == .melo ? [.melo, .meloKO] : isSystem ? [] : [self] }
     var componentTitle: String { self == .melo ? "中文与英语" : self == .meloKO ? "韩语" : title }
     func model(for language: MeetingLanguage) -> Self { self == .melo && language.speechCode == "ko" ? .meloKO : self }
 
@@ -19,6 +21,7 @@ enum SpokenEngine: String, CaseIterable, Codable, Identifiable, Sendable {
         case .meloKO: return "MeloTTS · 韩语（测试版）"
         case .qwen: return "Qwen3-TTS 0.6B"
         case .qwen17: return "Qwen3-TTS 1.7B"
+        case .system: return "macOS 系统朗读"
         }
     }
 
@@ -29,25 +32,28 @@ enum SpokenEngine: String, CaseIterable, Codable, Identifiable, Sendable {
         case .meloKO: return "韩语语音包 · 部分词语的发音仍需改进"
         case .qwen: return "4 位量化 · 普通话、英语、韩语等十种语言"
         case .qwen17: return "4 位量化 · 十种语言 · 平静自然的口译语气"
+        case .system: return "系统内置音色 · 无需下载额外模型，按系统语音资源支持中英韩等语言"
         }
     }
 
     var supportedSystem: Bool {
+        if isSystem { return true }
         if isQwen {
             if #available(macOS 15.0, *) { return true }
         } else if #available(macOS 15.5, *) { return true }
         return false
     }
-    var minimumSystem: String { isQwen ? "macOS 15" : "macOS 15.5" }
+    var minimumSystem: String { isSystem ? "macOS 14" : isQwen ? "macOS 15" : "macOS 15.5" }
 
     func supports(_ language: MeetingLanguage) -> Bool {
+        if isSystem { return !SystemSpeechVoices.voices(for: language).isEmpty }
         if self == .meloKO { return language.speechCode == "ko" }
         if self == .melo { return ["zh", "en", "ko"].contains(language.speechCode) }
         let codes = isQwen ? ["zh", "en", "ko", "ja", "de", "fr", "ru", "pt", "es", "it"] : ["zh", "en"]
         return codes.contains(language.speechCode)
     }
 
-    struct Voice: Identifiable, Sendable {
+    struct Voice: Identifiable, Sendable, Equatable {
         let id: String
         let title: String
         let language: String
@@ -70,10 +76,13 @@ enum SpokenEngine: String, CaseIterable, Codable, Identifiable, Sendable {
                     Voice(id: "aiden", title: "Aiden · 英语男声", language: "en"),
                     Voice(id: "sohee", title: "Sohee · 韩语女声", language: "ko"),
                     Voice(id: "ono_anna", title: "Ono Anna · 日语女声", language: "ja")]
+        case .system:
+            return SystemSpeechVoices.allVoices()
         }
     }
 
     func voices(for language: MeetingLanguage) -> [Voice] {
+        if isSystem { return SystemSpeechVoices.voices(for: language) }
         if self == .melo && language.speechCode == "ko" { return SpokenEngine.meloKO.voices }
         if isQwen && language.speechCode == "zh" {
             return voices.filter { $0.language == "zh" }
@@ -88,6 +97,7 @@ enum SpokenEngine: String, CaseIterable, Codable, Identifiable, Sendable {
         case .meloKO: return URL(string: "https://huggingface.co/MiaoMint/MeloTTS-ONNX")!
         case .qwen: return URL(string: "https://huggingface.co/sakasegawa/Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF")!
         case .qwen17: return URL(string: "https://huggingface.co/sakasegawa/Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF")!
+        case .system: return URL(string: "https://support.apple.com/guide/mac-help/mh27448/mac")!
         }
     }
 
@@ -108,16 +118,19 @@ enum SpokenEngine: String, CaseIterable, Codable, Identifiable, Sendable {
         case .qwen17:
             return (URL(string: "https://huggingface.co/sakasegawa/Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF/resolve/a72e6c6575d67652488cdffc1c863215a9899978/Qwen3-TTS-12Hz-1.7B-CustomVoice-Q4_K.gguf")!,
                     1_329_512_960, "d643b25ffa11e7c9687aae50d21b5a47076c4f5642c5e6b957f101a98024cc74")
+        case .system:
+            return (source, 0, "")
         }
     }
-    var downloadSize: String { ByteCountFormatter.string(fromByteCount: download.bytes, countStyle: .file) }
-    var modelName: String { isQwen ? "model.gguf" : self == .kokoro ? "model.int8.onnx" : "model.onnx" }
+    var downloadSize: String { isSystem ? "系统内置" : ByteCountFormatter.string(fromByteCount: download.bytes, countStyle: .file) }
+    var modelName: String { isSystem ? "" : isQwen ? "model.gguf" : self == .kokoro ? "model.int8.onnx" : "model.onnx" }
     var requiredFiles: [String] {
         switch self {
         case .kokoro: return [modelName, "voices.bin", "tokens.txt", "lexicon-zh.txt", "lexicon-us-en.txt", "phone-zh.fst", "date-zh.fst", "number-zh.fst", "espeak-ng-data/en_dict"]
         case .melo: return [modelName, "tokens.txt", "lexicon.txt", "phone.fst", "date.fst", "number.fst"]
         case .meloKO: return [modelName, "frontend.json"]
         case .qwen, .qwen17: return [modelName]
+        case .system: return []
         }
     }
 }
@@ -162,7 +175,8 @@ struct SpokenSettings: Codable, Equatable {
         let voices = engine.voices(for: language)
         return voices.first { $0.id == self.voices[engine] }?.id
             ?? voices.first { $0.language == language.speechCode }?.id
-            ?? voices[0].id
+            ?? voices.first?.id
+            ?? ""
     }
 }
 
@@ -171,6 +185,7 @@ enum SpokenModelFiles {
     static func directory(_ engine: SpokenEngine, root: URL = SpokenModelFiles.root) -> URL { root.appendingPathComponent(engine.rawValue, isDirectory: true) }
 
     static func installed(_ engine: SpokenEngine, root: URL = SpokenModelFiles.root) -> Bool {
+        if engine.isSystem { return true }
         let folder = directory(engine, root: root)
         let marker = folder.appendingPathComponent(".verified")
         guard (try? String(contentsOf: marker, encoding: .utf8)) == engine.download.sha else { return false }

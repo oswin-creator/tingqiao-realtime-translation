@@ -11,14 +11,22 @@ extension EnvironmentValues {
     }
 }
 
+private final class CustomAskState: ObservableObject {
+    @Published var showing = false
+    @Published var minutes: Int = max(1, min(180, UserDefaults.standard.integer(forKey: "assistant.customMinutes") == 0 ? 10 : UserDefaults.standard.integer(forKey: "assistant.customMinutes")))
+    @Published var question = ""
+}
+
 struct AssistantButtons: View {
     @ObservedObject var model: AppModel
     @Environment(\.captionSurfaceOpacity) private var surfaceOpacity
+    @StateObject private var customState = CustomAskState()
     var compact = false
+    private let presetMinutes = [5, 10, 15, 30, 60]
 
     var body: some View {
         HStack(spacing: 6) {
-            ForEach(AssistantAction.allCases, id: \.self) { action in
+            ForEach([AssistantAction.answer, .explain], id: \.self) { action in
                 Button { model.askAssistant(action) } label: {
                     Label(action.title, systemImage: action.icon)
                         .font(.system(size: compact ? 11 : 12, weight: .semibold))
@@ -30,7 +38,78 @@ struct AssistantButtons: View {
                 }.buttonStyle(.plain).disabled(model.assistantBusy)
                     .help(action == .answer ? "参考最近五分钟，逐个回答最近十五段里的问题" : "参考最近五分钟，解释最近十五段在讨论什么")
             }
+            Button { customState.showing.toggle() } label: {
+                Label(AssistantAction.custom.title, systemImage: AssistantAction.custom.icon)
+                    .font(.system(size: compact ? 11 : 12, weight: .semibold))
+                    .fixedSize()
+                    .padding(.horizontal, compact ? 8 : 9)
+                    .padding(.vertical, compact ? 5 : 7)
+                    .foregroundStyle(Palette.accent)
+                    .background(Palette.accent.opacity(0.06 * surfaceOpacity), in: RoundedRectangle(cornerRadius: 8))
+            }.buttonStyle(.plain).disabled(model.assistantBusy)
+                .help("自选最近多少分钟的会议内容，并输入你想问的问题")
+                .popover(isPresented: $customState.showing, arrowEdge: .top) {
+                    customAskPopover
+                }
         }
+    }
+
+    private var customAskPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("自由提问", systemImage: AssistantAction.custom.icon)
+                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
+                Spacer()
+                Button { customState.showing = false } label: {
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.muted)
+                }.buttonStyle(.plain)
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                Text("参考范围：距现在最近 \(customState.minutes) 分钟")
+                    .font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.muted)
+                HStack(spacing: 5) {
+                    ForEach(presetMinutes, id: \.self) { m in
+                        Button("\(m)分钟") {
+                            customState.minutes = m
+                            UserDefaults.standard.set(m, forKey: "assistant.customMinutes")
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: customState.minutes == m ? .semibold : .regular))
+                        .foregroundStyle(customState.minutes == m ? Palette.accent : Palette.muted)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(customState.minutes == m ? Palette.accent.opacity(0.12) : Palette.canvas, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    Spacer(minLength: 4)
+                    Stepper("", value: Binding(get: { customState.minutes }, set: {
+                        customState.minutes = min(180, max(1, $0))
+                        UserDefaults.standard.set(customState.minutes, forKey: "assistant.customMinutes")
+                    }), in: 1...180).labelsHidden().controlSize(.small)
+                }
+            }
+            TextField("输入你想问的问题（例如：总结刚才的重点）", text: $customState.question)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12))
+                .onSubmit { submitCustomQuestion() }
+            HStack {
+                Spacer()
+                Button("取消") { customState.showing = false }.controlSize(.small)
+                Button("提问") { submitCustomQuestion() }
+                    .buttonStyle(.borderedProminent).tint(Palette.accent).controlSize(.small)
+                    .disabled(customState.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.assistantBusy)
+            }
+        }
+        .padding(14).frame(width: 340)
+        .background(.white).foregroundStyle(Palette.ink).preferredColorScheme(.light)
+    }
+
+    private func submitCustomQuestion() {
+        let q = customState.question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !model.assistantBusy else { return }
+        let minutes = customState.minutes
+        UserDefaults.standard.set(minutes, forKey: "assistant.customMinutes")
+        customState.showing = false
+        customState.question = ""
+        model.askCustomAssistant(minutes: minutes, question: q)
     }
 }
 
@@ -139,7 +218,7 @@ struct AssistantSettingsView: View {
                         GridRow {
                             Text("API Key")
                             VStack(alignment: .leading, spacing: 5) {
-                                SecureField(form.savedAccount == nil ? "输入 API Key" : "********（已保存，输入可替换）", text: $form.key)
+                                RevealableKeyField(placeholder: form.savedAccount == nil ? "输入 API Key" : "********（已保存，输入可替换）", text: $form.key)
                                     .accessibilityLabel("问答 API Key")
                                 if form.checkingKey {
                                     Text("正在检查已保存的密钥…").font(.system(size: 10)).foregroundStyle(Palette.muted)

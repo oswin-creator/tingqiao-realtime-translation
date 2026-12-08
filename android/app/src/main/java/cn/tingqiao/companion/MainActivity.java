@@ -24,7 +24,9 @@ public class MainActivity extends Activity {
     private String origin;
     private String pairing;
     private BleCaptionClient ble;
-    private boolean blePage=false, bleScanPage=false, followBle=true, bleOriginal=true;
+    private boolean blePage=false, bleScanPage=false, followBle=true, bleOriginal=true, bleHasMore=false, bleLoadingMore=false;
+    private int bleCaptionLimit = 200;
+    private int blePrependHeight = -1;
     private static final int[] CAPTION_SIZES = {16, 20, 24, 28, 34, 40};
     private int captionSize = 24;
     private TextView bleStatus;
@@ -302,7 +304,7 @@ public class MainActivity extends Activity {
     private void showBluetoothCaptions(){
         if(getCurrentFocus()!=null)((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(getCurrentFocus().getWindowToken(),0);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
-        bleScanPage=false;blePage=true;followBle=true;bleCaptions.clear();bleCards.clear();bleCardContents.clear();
+        bleScanPage=false;blePage=true;followBle=true;bleHasMore=false;bleLoadingMore=false;bleCaptionLimit=200;blePrependHeight=-1;bleCaptions.clear();bleCards.clear();bleCardContents.clear();
         LinearLayout page=new CaptionLayout(this);page.setBackgroundColor(BG);
         page.addView(captionHeader("蓝牙字幕", this::checkBluetooth));
         LinearLayout header=column(10,3);header.setBackgroundColor(BG);header.setElevation(dp(1));
@@ -323,7 +325,16 @@ public class MainActivity extends Activity {
         answer.setOnClickListener(v -> askBluetoothAssistant(true));
         explain.setOnClickListener(v -> askBluetoothAssistant(false));
         bleScroll=new ScrollView(this);bleScroll.setFillViewport(true);bleScroll.setFocusableInTouchMode(true);bleScroll.setDescendantFocusability(android.view.ViewGroup.FOCUS_BEFORE_DESCENDANTS);bleRows=new LinearLayout(this);bleRows.setOrientation(1);bleRows.setPadding(dp(10),dp(5),dp(10),dp(6));bleScroll.addView(bleRows);
-        bleScroll.setOnScrollChangeListener((View v,int x,int y,int oldX,int oldY)->{if(bleRows!=null)followBle=bleRows.getHeight()-(y+bleScroll.getHeight())<dp(40);});
+        bleScroll.setOnScrollChangeListener((View v,int x,int y,int oldX,int oldY)->{
+            if(bleRows==null)return;
+            followBle=bleRows.getHeight()-(y+bleScroll.getHeight())<dp(40);
+            if(!followBle && bleHasMore && !bleLoadingMore && y<=dp(40)){
+                bleLoadingMore=true;
+                blePrependHeight=bleRows.getHeight();
+                bleCaptionLimit+=200;
+                if(!ble.requestMore(bleCaptionLimit)){bleLoadingMore=false;blePrependHeight=-1;}
+            }
+        });
         page.addView(bleScroll,new LinearLayout.LayoutParams(-1,0,1));
         FrameLayout overlayHost = new FrameLayout(this);
         overlayHost.addView(page, new FrameLayout.LayoutParams(-1, -1));
@@ -360,10 +371,13 @@ public class MainActivity extends Activity {
     private void applyBluetoothUpdate(JSONObject update){
         if(!blePage)return;
         try{
-            String kind=update.getString("kind");if("snapshot".equals(kind))bleCaptions.clear();else if(!"patch".equals(kind))throw new JSONException("invalid update");
+            String kind=update.getString("kind");if("snapshot".equals(kind)){bleCaptions.clear();bleCaptionLimit=Math.max(200,update.getJSONArray("captions").length());}else if(!"patch".equals(kind))throw new JSONException("invalid update");
+            if(update.has("hasMore"))bleHasMore=update.optBoolean("hasMore",false);
             JSONArray removed=update.optJSONArray("removed");if(removed!=null)for(int i=0;i<removed.length();i++)bleCaptions.remove(removed.getString(i));
             JSONArray captions=update.getJSONArray("captions");for(int i=0;i<captions.length();i++){JSONObject c=captions.getJSONObject(i);bleCaptions.put(c.getString("id"),c);}
-            if(bleCaptions.size()>80){ArrayList<JSONObject> ordered=orderedCaptions();while(ordered.size()>80)bleCaptions.remove(ordered.remove(0).getString("id"));}
+            int cap=Math.max(200,bleCaptionLimit);
+            if(bleCaptions.size()>cap){ArrayList<JSONObject> ordered=orderedCaptions();while(ordered.size()>cap)bleCaptions.remove(ordered.remove(0).getString("id"));}
+            bleLoadingMore=false;
             bleStatus.setText("蓝牙已连接 · "+update.optString("status","等待字幕"));
             if ("snapshot".equals(kind) || captions.length() > 0 || (removed != null && removed.length() > 0)) renderBluetooth();
             JSONObject assistant = update.optJSONObject("assistant");
@@ -392,8 +406,15 @@ public class MainActivity extends Activity {
             if(row.getParent()==null)bleRows.addView(row,index);
             index++;
         }
-        if(bleCaptions.isEmpty()){TextView empty=text("等待下一句对话…",18,MUTED,false);empty.setPadding(dp(16),dp(70),dp(16),dp(70));bleRows.addView(empty);}
-        bleScroll.post(()->{if(follow)bleScroll.scrollTo(0,Math.max(0,bleRows.getHeight()-bleScroll.getHeight()));else bleScroll.scrollTo(0,previousY);followBle=follow;});
+        if(bleCaptions.isEmpty()){bleCaptionLimit=200;TextView empty=text("等待下一句对话…",18,MUTED,false);empty.setPadding(dp(16),dp(70),dp(16),dp(70));bleRows.addView(empty);}
+        final int oldHeight=blePrependHeight;
+        blePrependHeight=-1;
+        bleScroll.post(()->{
+            if(follow){bleScroll.scrollTo(0,Math.max(0,bleRows.getHeight()-bleScroll.getHeight()));}
+            else if(oldHeight>0 && bleRows.getHeight()>oldHeight){bleScroll.scrollTo(0,previousY+(bleRows.getHeight()-oldHeight));}
+            else{bleScroll.scrollTo(0,previousY);}
+            followBle=follow;
+        });
     }
     private View captionCard(JSONObject caption){
         LinearLayout row=column(10,5);row.setBackground(rounded(Color.WHITE,10));
@@ -404,7 +425,7 @@ public class MainActivity extends Activity {
         String original=caption.optString("original"),translated=caption.optString("translated");
         boolean draft=caption.optBoolean("isDraft");
         if((bleOriginal || draft) && !original.isEmpty())addCaptionLine(row,original,Math.max(11,Math.round(captionSize*.58f)),MUTED,false);
-        addCaptionLine(row,draft?"正在听 · 确认整句后翻译":translated.isEmpty()?"正在翻译…":translated,captionSize,INK,true);
+        addCaptionLine(row,!translated.isEmpty()?translated:draft?"正在听 · 确认整句后翻译":"正在翻译…",captionSize,INK,!draft);
         return row;
     }
     private void addCaptionLine(LinearLayout row,String value,int size,int color,boolean selectable){

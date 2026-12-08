@@ -12,24 +12,118 @@ enum TranslationProvider: String, Codable, CaseIterable {
     case googleFree = "谷歌 · 免费试用", googleCloud = "谷歌 · 官方接口", custom = "自定义大模型", indexTranslate = "Index · 免费"
 }
 
+enum AliyunRegion: String, Codable, CaseIterable, Identifiable, Sendable {
+    case beijing = "cn-beijing"
+    case singapore = "ap-southeast-1"
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .beijing: return "中国（北京）"
+        case .singapore: return "新加坡（国际）"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .beijing: return "北京区"
+        case .singapore: return "新加坡区"
+        }
+    }
+
+    var consoleURL: URL {
+        switch self {
+        case .beijing: return URL(string: "https://bailian.console.aliyun.com/")!
+        case .singapore: return URL(string: "https://modelstudio.console.alibabacloud.com/")!
+        }
+    }
+
+    var keychainAccount: String {
+        switch self {
+        case .beijing: return "aliyun-dashscope-beijing"
+        case .singapore: return "aliyun-dashscope-singapore"
+        }
+    }
+
+    static func sanitizedWorkspaceID(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let valid = trimmed.count <= 64 && trimmed.unicodeScalars.allSatisfy {
+            ($0.value >= 48 && $0.value <= 57) || ($0.value >= 65 && $0.value <= 90)
+                || ($0.value >= 97 && $0.value <= 122) || $0.value == 45
+        }
+        guard valid, !trimmed.hasPrefix("-"), !trimmed.hasSuffix("-") else {
+            throw BridgeError("阿里云 Workspace ID 格式无效，仅支持字母、数字与连字符。", retryable: false)
+        }
+        return trimmed
+    }
+
+    func liveTranslateURL(workspaceID: String = "", model: String = "qwen3.8-livetranslate-flash-realtime") throws -> URL {
+        let ws = try Self.sanitizedWorkspaceID(workspaceID)
+        let host: String
+        switch self {
+        case .beijing:
+            host = ws.isEmpty ? "dashscope.aliyuncs.com" : "\(ws).cn-beijing.maas.aliyuncs.com"
+        case .singapore:
+            host = ws.isEmpty ? "dashscope-intl.aliyuncs.com" : "\(ws).ap-southeast-1.maas.aliyuncs.com"
+        }
+        var components = URLComponents()
+        components.scheme = "wss"
+        components.host = host
+        components.path = "/api-ws/v1/realtime"
+        components.queryItems = [URLQueryItem(name: "model", value: model)]
+        guard let url = components.url else { throw BridgeError("无法生成阿里云实时翻译地址。", retryable: false) }
+        return url
+    }
+
+    func cloudASRURL(workspaceID: String = "") throws -> URL {
+        let ws = try Self.sanitizedWorkspaceID(workspaceID)
+        let host = ws.isEmpty
+            ? (self == .beijing ? "dashscope.aliyuncs.com" : "dashscope-intl.aliyuncs.com")
+            : "\(ws).\(rawValue).maas.aliyuncs.com"
+        var components = URLComponents()
+        components.scheme = "wss"
+        components.host = host
+        components.path = "/api-ws/v1/inference"
+        guard let url = components.url else { throw BridgeError("无法生成 CloudASR 识别地址。", retryable: false) }
+        return url
+    }
+}
+
 enum RecognitionEngine: String, Codable, CaseIterable {
     case apple = "Apple 系统识别", whisperTurbo = "Whisper large-v3-turbo"
-    case whisperKomix = "Whisper Medium KomixV2"
     case qwenASR = "Qwen3-ASR-1.7B"
     case whisperLarge = "Whisper Large V3"
+    case qwenAudioStreaming = "Qwen-Audio 3.1 Streaming（在线）"
 
-    var isLocalModel: Bool { self != .apple }
-    var isWhisper: Bool { self != .apple && self != .qwenASR }
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        let name = try value.decode(String.self)
+        if name == "Paraformer Realtime v2（在线）" {
+            self = .qwenAudioStreaming
+        } else if name == "Whisper Medium KomixV2" {
+            self = .whisperTurbo
+        } else if let engine = Self(rawValue: name) {
+            self = engine
+        } else {
+            throw DecodingError.dataCorruptedError(in: value, debugDescription: "Unknown recognition engine: \(name)")
+        }
+    }
+
+    var isLocalModel: Bool { self != .apple && self != .qwenAudioStreaming }
+    var isCloudStreaming: Bool { self == .qwenAudioStreaming }
+    var isWhisper: Bool { self != .apple && self != .qwenASR && self != .qwenAudioStreaming }
     var shortTitle: String {
         switch self {
         case .apple: return "Apple"
         case .whisperTurbo: return "Whisper Turbo"
-        case .whisperKomix: return "Whisper KomixV2"
         case .qwenASR: return "Qwen3 ASR"
         case .whisperLarge: return "Whisper Large V3"
+        case .qwenAudioStreaming: return "Qwen-Audio 3.1"
         }
     }
-    func supports(_ language: String) -> Bool { self != .whisperKomix || language.hasPrefix("ko") }
+    func supports(_ language: String) -> Bool { true }
 }
 
 enum MeetingLanguage: String, Codable, CaseIterable {
@@ -75,6 +169,10 @@ struct AppSettings: Codable {
     var provider: TranslationProvider = .googleFree
     var baseURL = "https://api.deepseek.com"
     var model = ""
+    var useTwoStageTranslation = false
+    var preTranslateProvider: TranslationProvider = .indexTranslate
+    var preTranslateBaseURL = "https://api.deepseek.com"
+    var preTranslateModel = ""
     var recognitionEngine: RecognitionEngine = .apple
     var localRecognition = true
     var showOriginal = true
@@ -87,8 +185,34 @@ struct AppSettings: Codable {
     var floatingOpacity = 1.0
     var floatingAlwaysOnTop = true
     var floatingFontSize = 24.0
+    var liveTranslateEnabled = false
+    var liveTranslateRegion: AliyunRegion = .beijing
+    var liveTranslateVoice = "Tina"
+    var liveTranslateVoiceClone = false
+    var cloudASRRegion: AliyunRegion = .beijing
+    var aliyunBeijingWorkspaceID = ""
+    var aliyunSingaporeWorkspaceID = ""
+    func aliyunWorkspaceID(for region: AliyunRegion) -> String {
+        region == .beijing ? aliyunBeijingWorkspaceID : aliyunSingaporeWorkspaceID
+    }
     var effectiveTranslationContextCount: Int {
         useTranslationContext ? min(6, max(1, translationContextCount)) : 0
+    }
+    var preTranslationSettings: AppSettings {
+        var copy = self
+        copy.provider = preTranslateProvider
+        copy.baseURL = preTranslateBaseURL
+        copy.model = preTranslateModel
+        return copy
+    }
+    var hasDistinctPreTranslator: Bool {
+        guard useTwoStageTranslation else { return false }
+        if preTranslateProvider != provider { return true }
+        if preTranslateProvider == .custom {
+            return preTranslateBaseURL.trimmingCharacters(in: .whitespacesAndNewlines) != baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                || preTranslateModel.trimmingCharacters(in: .whitespacesAndNewlines) != model.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return false
     }
     static func load() -> Self {
         guard let data = UserDefaults.standard.data(forKey: "settings"), let value = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
@@ -98,9 +222,12 @@ struct AppSettings: Codable {
 
     enum CodingKeys: String, CodingKey {
         case mode, language, targetLanguage, microphoneID, applicationID, provider, baseURL, model
+        case useTwoStageTranslation, preTranslateProvider, preTranslateBaseURL, preTranslateModel
         case recognitionEngine, localRecognition, showOriginal, fontSize, useTranslationContext, translationContextCount
         case floatingOpacity, floatingAlwaysOnTop, floatingFontSize
         case useTerminology, useTerminologyMemory, terminologyDomains
+        case liveTranslateEnabled, liveTranslateRegion, liveTranslateVoice, liveTranslateVoiceClone
+        case aliyunBeijingWorkspaceID, aliyunSingaporeWorkspaceID, cloudASRRegion
     }
 }
 
@@ -117,6 +244,10 @@ extension AppSettings {
         provider = try values.decodeIfPresent(TranslationProvider.self, forKey: .provider) ?? provider
         baseURL = try values.decodeIfPresent(String.self, forKey: .baseURL) ?? baseURL
         model = try values.decodeIfPresent(String.self, forKey: .model) ?? model
+        useTwoStageTranslation = try values.decodeIfPresent(Bool.self, forKey: .useTwoStageTranslation) ?? useTwoStageTranslation
+        preTranslateProvider = try values.decodeIfPresent(TranslationProvider.self, forKey: .preTranslateProvider) ?? preTranslateProvider
+        preTranslateBaseURL = try values.decodeIfPresent(String.self, forKey: .preTranslateBaseURL) ?? preTranslateBaseURL
+        preTranslateModel = try values.decodeIfPresent(String.self, forKey: .preTranslateModel) ?? preTranslateModel
         recognitionEngine = try values.decodeIfPresent(RecognitionEngine.self, forKey: .recognitionEngine) ?? .apple
         localRecognition = try values.decodeIfPresent(Bool.self, forKey: .localRecognition) ?? localRecognition
         showOriginal = try values.decodeIfPresent(Bool.self, forKey: .showOriginal) ?? showOriginal
@@ -129,6 +260,13 @@ extension AppSettings {
         floatingOpacity = min(1, max(0, try values.decodeIfPresent(Double.self, forKey: .floatingOpacity) ?? floatingOpacity))
         floatingAlwaysOnTop = try values.decodeIfPresent(Bool.self, forKey: .floatingAlwaysOnTop) ?? floatingAlwaysOnTop
         floatingFontSize = min(48, max(12, try values.decodeIfPresent(Double.self, forKey: .floatingFontSize) ?? fontSize))
+        liveTranslateEnabled = try values.decodeIfPresent(Bool.self, forKey: .liveTranslateEnabled) ?? liveTranslateEnabled
+        liveTranslateRegion = try values.decodeIfPresent(AliyunRegion.self, forKey: .liveTranslateRegion) ?? liveTranslateRegion
+        liveTranslateVoice = try values.decodeIfPresent(String.self, forKey: .liveTranslateVoice) ?? liveTranslateVoice
+        liveTranslateVoiceClone = try values.decodeIfPresent(Bool.self, forKey: .liveTranslateVoiceClone) ?? liveTranslateVoiceClone
+        cloudASRRegion = try values.decodeIfPresent(AliyunRegion.self, forKey: .cloudASRRegion) ?? cloudASRRegion
+        aliyunBeijingWorkspaceID = try values.decodeIfPresent(String.self, forKey: .aliyunBeijingWorkspaceID) ?? aliyunBeijingWorkspaceID
+        aliyunSingaporeWorkspaceID = try values.decodeIfPresent(String.self, forKey: .aliyunSingaporeWorkspaceID) ?? aliyunSingaporeWorkspaceID
     }
 }
 
@@ -180,6 +318,7 @@ enum TranslationHistory {
         // Use capture order, not completion order: retries may complete after newer audio.
         for earlier in jobs[..<index].reversed() {
             guard earlier.deletedAt == nil, earlier.sessionID == job.sessionID, earlier.stage != .recognize,
+                  earlier.isProvisional != true,
                   !earlier.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !RepeatedText.containsRun(earlier.original), !RepeatedText.containsTranslationRun(earlier.translated) else { continue }
             let translation = earlier.resolvedTargetLanguage == job.resolvedTargetLanguage && !earlier.translated.isEmpty ? earlier.translated : nil
@@ -193,19 +332,35 @@ enum TranslationHistory {
 enum JobStage: String, Codable { case recognize, translate, done, blocked }
 
 enum AssistantAction: String, Codable, CaseIterable {
-    case answer, explain
-    var title: String { self == .answer ? "帮我回答" : "解释刚才" }
-    var icon: String { self == .answer ? "bubble.left.and.bubble.right" : "sparkle.magnifyingglass" }
+    case answer, explain, custom
+    var title: String {
+        switch self {
+        case .answer: return "帮我回答"
+        case .explain: return "解释刚才"
+        case .custom: return "自由提问"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .answer: return "bubble.left.and.bubble.right"
+        case .explain: return "sparkle.magnifyingglass"
+        case .custom: return "text.bubble"
+        }
+    }
 }
 
 struct AssistantRequest: Equatable {
     var action: AssistantAction
     var id: String
+    var minutes: Int? = nil
+    var question: String? = nil
 
-    init?(action: String, id: String) {
+    init?(action: String, id: String, minutes: Int? = nil, question: String? = nil) {
         guard let action = AssistantAction(rawValue: action), Self.validID(id) else { return nil }
         self.action = action
         self.id = id
+        self.minutes = minutes.map { min(180, max(1, $0)) }
+        self.question = question?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func validID(_ id: String) -> Bool {
@@ -225,6 +380,7 @@ struct AssistantReply: Codable, Equatable {
 
 struct Caption: Codable, Identifiable, Equatable {
     var isDraft: Bool? = nil
+    var isProvisional: Bool? = nil
     var id: UUID
     var date: Date
     var original: String
@@ -233,8 +389,9 @@ struct Caption: Codable, Identifiable, Equatable {
 
     var displayText: String {
         if let recognitionStatus { return recognitionStatus }
+        if !translated.isEmpty { return translated }
         if isDraft == true { return "正在听 · 确认整句后翻译" }
-        return translated.isEmpty ? "正在翻译…" : translated
+        return "正在翻译…"
     }
 }
 struct AudioJob: Codable, Identifiable, Equatable {
@@ -256,6 +413,10 @@ struct AudioJob: Codable, Identifiable, Equatable {
     var newAudioSampleCount: Int? = nil
     var audioTimelineID: UUID? = nil
     var recognitionSuspected: Bool? = nil
+    var isProvisional: Bool? = nil
+    var needsFinalTranslation: Bool? = nil
+    var cloudSentenceKey: String? = nil
+    var provisionalMergeCount: Int? = nil
     var effectiveContextSampleCount: Int { contextSampleCount ?? (overlap ? 8000 : 0) }
     var audioEndSample: Int64? {
         guard let start = audioStartSample, let count = newAudioSampleCount else { return nil }

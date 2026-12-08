@@ -32,19 +32,19 @@
 | --- | --- |
 | **线上与线下收音** | 线上读取系统或指定应用的声音，线下选择电脑、USB 或蓝牙麦克风。 |
 | **16 种语言可选** | 原文和译文分别选择。Whisper 的多种语言共用一份模型。 |
-| **五种识别引擎** | Apple 系统识别、Whisper Turbo、Whisper Medium KomixV2（韩语）、Whisper Large V3、Qwen3-ASR-1.7B，模型按需下载。 |
-| **自由选择翻译服务** | 谷歌免 Key 试用接口、Google Cloud、Index-Translate，以及兼容 Chat Completions 的自定义接口。 |
+| **本地与在线识别** | Apple 系统识别、Whisper Turbo、Whisper Large V3、Qwen3-ASR-1.7B，以及阿里云百炼在线识别与实时翻译。本地模型按需下载。 |
+| **自由选择翻译服务** | 谷歌免 Key 试用接口、Google Cloud、Index-Translate，以及兼容 Chat Completions 的自定义接口（支持可选两段式预翻译）。 |
 | **结合上文翻译** | 可参考前面 1–6 段原文和已有译文，当前字幕只显示本段的翻译。 |
 | **桌面悬浮字幕** | 多句历史滚动、回到最新、透明度、始终置顶、独立字号和窗口缩放。 |
 | **手机随身字幕** | Wi-Fi 扫码或蓝牙直连，支持记住多台电脑的配对。 |
-| **点一下再问答** | 参考最近五分钟背景，逐个回答最近 15 段的问题，或解释这 15 段。回答使用提问语言并附目标语言译文；每题可设 1–3 句，思考过程可折叠。 |
+| **点一下再问答** | 支持「帮我回答」「解释刚才」及「自由提问」（可自选最近 1–180 分钟内容并输入问题）；每题可设 1–3 句，思考过程可折叠。 |
 | **整理会议记录** | 本机历史、单条删除、清空与撤销、TXT 导出。待处理音频暂存在内存中，确认后的字幕保存在本机。 |
 
 ### 支持的语言选项
 
 英语、韩语、日语、简体中文、繁体中文、西班牙语、法语、德语、葡萄牙语、意大利语、俄语、阿拉伯语、印地语、印尼语、越南语、泰语。
 
-Apple 识别范围取决于系统和语言资源。在「翻译设置 → 语音识别」中，可以检查当前语言支持、打开系统语言设置。macOS 26 的新识别引擎若缺少当前资源，可点按钮手动下载。多语言模型切换语言共用已经下载的权重；KomixV2 仅用于韩语。
+Apple 识别范围取决于系统和语言资源。在「翻译设置 → 语音识别」中，可以检查当前语言支持、打开系统语言设置。macOS 26 的新识别引擎若缺少当前资源，可点按钮手动下载。多语言模型切换语言共用已经下载的权重。
 
 ## 把字幕放在手机上
 
@@ -63,7 +63,7 @@ Apple 识别范围取决于系统和语言资源。在「翻译设置 → 语音
 
 新版提供 5 步简短引导，介绍收音、识别、翻译、随身字幕和会议助手。点「下一步」会打开对应菜单并定位设置，随时可以跳过或退出。顶部「使用引导」和帮助菜单都能重新打开。
 
-推荐从 **Whisper large-v3-turbo 本机识别 + 模力方舟 Hy-MT2-30B-A3B 自定义翻译**开始，翻译参考前 4 段，在成本与效果间取得平衡。个人用量参考约 **2 小时 0.1 元**，实际按 Token 和平台价格计费，受发言量与上文长度影响。[查看模型与价格](https://ai.gitee.com/serverless-api?model=Hy-MT2-30B-A3B)
+推荐从 **Whisper large-v3-turbo 本机识别 + 兼容 Chat Completions 的轻量翻译模型（如 HY-MT 系列）**开始，翻译参考前 4 段，在成本与效果间取得平衡；也可以直接在「翻译设置」中启用阿里云百炼在线识别或实时翻译。
 
 「帮我回答」「解释刚才」使用单独的通用对话模型，例如 DeepSeek，建议先选低思考、最多 3 句。会议助手密钥保存后，返回设置页会显示固定星号与已保存状态，真实密钥留在钥匙串。
 
@@ -84,9 +84,9 @@ Apple 识别范围取决于系统和语言资源。在「翻译设置 → 语音
 
 | 平台 | 下载文件 | 系统要求 |
 | --- | --- | --- |
-| Mac | [听桥 0.2.45 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.45/TingQiao-macOS-arm64-0.2.45.dmg) | Apple 芯片，macOS 14+ |
-| 安卓随身字幕 | [听桥字幕 0.3.4 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.45/TingQiao-Captions-Android-0.3.4.apk) | Android 8+ |
-| 文件校验 | [SHA-256 校验值](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.45/SHA256SUMS.txt) | 可用于核对下载完整性 |
+| Mac | [听桥 0.2.59 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.59/TingQiao-macOS-arm64-0.2.59.dmg) | Apple 芯片，macOS 14+ |
+| 安卓随身字幕 | [听桥字幕 0.3.6 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.59/TingQiao-Captions-Android-0.3.6.apk) | Android 8+ |
+| 文件校验 | [SHA-256 校验值](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.59/SHA256SUMS.txt) | 可用于核对下载完整性 |
 
 Mac 打开 DMG，把听桥拖进「应用程序」。安卓下载 APK 安装。也可以让手机与电脑连接同一个 Wi-Fi，用手机相机扫描 Mac 二维码，在浏览器直接看字幕，无需下载 App。
 
@@ -94,26 +94,26 @@ Mac 测试包使用固定自签名证书，尚未经过 Apple 公证，首次打
 
 本地识别模型在 App 中按需单独下载，每个模型都可单独移除。
 
-## 0.2.45 更新
+## 0.2.59 更新
 
-- 原文和译文增量写入 SQLite，待识别音频放在内存里，减少写盘。
-- 支持 MeloTTS 和 Qwen3-TTS 本机耳机播报，可单独调节音量，当前播报的小句用黄色标出。
-- 安卓 0.3.4 缩小字幕间距，加入连接检查，并提高翻译时 Wi-Fi 字幕刷新频率。
-- [查看发布说明](docs/RELEASE-0.2.45.md)。
+- 新增阿里云百炼在线语音识别（Qwen3-ASR-Flash / Fun-ASR）与实时翻译（Qwen3-LiveTranslate），翻译设置中支持一键跳转各在线服务商网页。
+- 新增两段式整句优化、可选两段式翻译（独立预翻译与限流自动回退），以及会议助手「自由提问」（1–180 分钟自选范围）。
+- 主窗口、悬浮窗、Wi-Fi 与蓝牙手机端默认展示最近 200 条字幕并支持上滑加载更多；安卓 0.3.6 同步支持流式实时译文与自由提问。
+- [查看发布说明](docs/RELEASE-0.2.59.md)。
 
-## 识别模型 · 0.2.45
+## 识别模型 · 0.2.59
 
 | 引擎 | 下载大小 | 安装后 | 语言 |
 | --- | --- | --- | --- |
 | Apple 系统识别 | macOS 管理 | macOS 管理 | 取决于系统资源 |
 | Whisper large-v3-turbo | 1.62 GB | 1.62 GB | 多语言 |
-| Whisper Medium KomixV2 | 3.06 GB | 约 1.53 GB | 韩语 |
 | Whisper Large V3 | 3.10 GB | 3.10 GB | 多语言 |
 | Qwen3-ASR-1.7B Q8 | 2.19 GB | 2.19 GB | 多语言 |
+| 阿里云百炼在线识别 / 实时翻译 | 云端接口 | 云端接口 | 多语言 |
 
-模型权重不放进安装包。下载前显示安装提示和来源，下载时显示进度，完成后校验；不用的模型可逐个移除。KomixV2 已修复韩语编码，旧文件首次使用时自动修复，无需重新下载权重。
+模型权重不放进安装包。本地模型下载前显示安装提示和来源，下载时显示进度，完成后校验；不用的模型可逐个移除。
 
-句尾明确时停顿约 0.7 秒提交，其他约 1.5 秒；连续发言约 7 秒起寻找自然停顿，最长 10 秒。强切后下一段附带前面 1.5 秒声音。异常重复先保留正常临时字幕，最多用本段音频复核一次。[查看更新说明](docs/RELEASE-0.2.45.md)。
+句尾明确时停顿约 0.7 秒提交，其他约 1.5 秒；连续发言约 7 秒起寻找自然停顿，最长 10 秒。强切后下一段附带前面 1.5 秒声音。异常重复先保留正常临时字幕，最多用本段音频复核一次。[查看更新说明](docs/RELEASE-0.2.59.md)。
 
 ## 设置与内置词库
 

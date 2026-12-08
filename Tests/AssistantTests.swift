@@ -37,6 +37,10 @@ import Foundation
         let frozen = AssistantContext.snapshot(from: timed + [future, deleted, other, draft], session: session, at: click)
         precondition(frozen.target.count == 15 && frozen.target.first!.original.hasPrefix("片段26 "))
         precondition(frozen.background.count == 16 && frozen.background.first!.original.hasPrefix("片段10 "))
+        let threeMin = AssistantContext.window(from: timed + [future, deleted, draft], minutes: 3, at: click)
+        precondition(threeMin.count == 19 && threeMin.first!.original.hasPrefix("片段22 ") && !threeMin.contains { $0.original == "未来问题" })
+        let crossSession = AssistantContext.window(from: timed + [future, deleted, other, draft], minutes: 3, at: click)
+        precondition(crossSession.count == 20 && !crossSession.contains { $0.original == "未来问题" })
         precondition(frozen.target[0].original.count > 450 && frozen.background[0].original.count > 450)
         precondition(!frozen.background.contains { $0.original == "未来问题" })
         let multi = #"{"answers":[{"turns":[1],"question":"为什么？","answer":["근거가 있습니다.","확인이 필요합니다."],"translation":["已有依据。","还需核对。"]},{"turns":[4,5],"question":"怎样做？","answer":["Check it first.","Then verify it."],"translation":["先检查。","再验证。"]},{"turns":[15],"question":"结果呢？","answer":["아직 확인되지 않았습니다."],"translation":["暂未确认。"]}]}"#
@@ -64,6 +68,9 @@ import Foundation
         client.settings.model = "explain-recent"
         let explained = try await client.respond(to: .explain, context: context, language: "ko-KR")
         precondition(explained.text == "刚才讨论了数据为什么缺失。")
+        client.settings.model = "custom-ask"
+        let customReply = try await client.respond(to: .custom, context: context, language: "ko-KR", question: "总结最近重点", minutes: 15)
+        precondition(customReply.text.contains("重点一") && customReply.text.contains("重点二"))
         client.settings.model = "stream-with-reasoning"
         let progress = ReasoningProgress()
         let streamed = try await client.respond(to: .answer, context: context, language: "ko-KR") { progress.values.append($0) }
@@ -160,21 +167,28 @@ private final class AssistantMock: URLProtocol {
         }
         let body = try! JSONSerialization.jsonObject(with: payload) as! [String: Any]
         let messages = body["messages"] as! [[String: String]]
-        let snapshot = try! JSONDecoder().decode(AssistantContext.Snapshot.self, from: Data(messages[1]["content"]!.utf8))
-        let context = snapshot.target
-        if body["model"] as? String == "meeting-model" { precondition(snapshot.background.map(\.original) == ["仅背景里的旧问题"]) }
-        precondition(body["reasoning_effort"] as? String == "low" && [4096, 16384].contains(body["max_completion_tokens"] as? Int ?? 0))
-        precondition(body["stream"] as? Bool == true)
         let instructions = messages[0]["content"]!
-        if instructions.contains("逐个回答") {
-            precondition(body["max_completion_tokens"] as? Int == 16384)
-            precondition(instructions.contains("所有问题") && instructions.contains("background 仅") && instructions.contains("提问原文的实际语言") && instructions.contains("translation") && instructions.contains("translation 单独最多 2") && instructions.contains("turns"))
+        if body["model"] as? String == "custom-ask" {
+            let customObj = try! JSONSerialization.jsonObject(with: Data(messages[1]["content"]!.utf8)) as! [String: Any]
+            precondition(customObj["minutes"] as? Int == 15 && customObj["question"] as? String == "总结最近重点")
+            precondition((customObj["transcript"] as? [[String: Any]])?.count == 15)
+            precondition(instructions.contains("最近 15 分钟"))
         } else {
-            precondition(body["max_completion_tokens"] as? Int == 4096)
-            precondition(instructions.contains("只帮助确定指代和上下文") && instructions.contains("最多 2 个完整短句"))
+            let snapshot = try! JSONDecoder().decode(AssistantContext.Snapshot.self, from: Data(messages[1]["content"]!.utf8))
+            let context = snapshot.target
+            if body["model"] as? String == "meeting-model" { precondition(snapshot.background.map(\.original) == ["仅背景里的旧问题"]) }
+            precondition(body["reasoning_effort"] as? String == "low" && [4096, 16384].contains(body["max_completion_tokens"] as? Int ?? 0))
+            precondition(body["stream"] as? Bool == true)
+            if instructions.contains("逐个回答") {
+                precondition(body["max_completion_tokens"] as? Int == 16384)
+                precondition(instructions.contains("所有问题") && instructions.contains("background 仅") && instructions.contains("提问原文的实际语言") && instructions.contains("translation") && instructions.contains("translation 单独最多 2") && instructions.contains("turns"))
+            } else {
+                precondition(body["max_completion_tokens"] as? Int == 4096)
+                precondition(instructions.contains("只帮助确定指代和上下文") && instructions.contains("最多 2 个完整短句"))
+            }
+            if body["model"] as? String == "target-french" { precondition(instructions.contains("另附回答的法语翻译")) }
+            precondition(context.count == 15 && context.last?.original == "原文 16")
         }
-        if body["model"] as? String == "target-french" { precondition(instructions.contains("另附回答的法语翻译")) }
-        precondition(context.count == 15 && context.last?.original == "原文 16")
         let isStream = body["model"] as? String == "stream-with-reasoning"
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": isStream ? "text/event-stream" : "application/json"])!
         let translations = body["model"] as? String == "target-french" ? ["Première réponse.", "Deuxième réponse."] : ["第一句。", "第二句。"]
@@ -182,6 +196,7 @@ private final class AssistantMock: URLProtocol {
         let payloadText: String
         switch body["model"] as? String {
         case "explain-recent": payloadText = #"{"choices":[{"finish_reason":"stop","message":{"content":"刚才讨论了数据为什么缺失。"}}]}"#
+        case "custom-ask": payloadText = #"{"choices":[{"finish_reason":"stop","message":{"content":"1. 重点一：数据对比。\n2. 重点二：结论确认。"}}]}"#
         case "length-with-sentence": payloadText = #"{"choices":[{"finish_reason":"length","message":{"content":"第一句。第二句还没"}}]}"#
         case "length-without-text": payloadText = #"{"choices":[{"finish_reason":"length","message":{"content":null}}]}"#
         case "length-without-sentence": payloadText = #"{"choices":[{"finish_reason":"length","message":{"content":"[\"还没写完"}}]}"#

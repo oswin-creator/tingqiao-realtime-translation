@@ -10,8 +10,18 @@ import CryptoKit
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
         check(RecognitionEngine.allCases.count == 5, "all five engines selectable")
-        check(LocalModel.all.count == 4, "four independent downloads")
-        check(Set(LocalModel.all.map(\.installedFile)).count == 4, "separate model paths")
+        check(RecognitionEngine.allCases.contains(.qwenAudioStreaming), "Qwen-Audio 3.1 Streaming selectable")
+        check(!RecognitionEngine.qwenAudioStreaming.isLocalModel && LocalModel.find(.qwenAudioStreaming) == nil, "CloudASR has no local artifact")
+        let previous = Data(#"{"recognitionEngine":"Paraformer Realtime v2（在线）","provider":"自定义大模型","model":"hy-mt-test","aliyunBeijingWorkspaceID":"ws-test"}"#.utf8)
+        let migrated = try JSONDecoder().decode(AppSettings.self, from: previous)
+        check(migrated.recognitionEngine == .qwenAudioStreaming && migrated.cloudASRRegion == .beijing, "upgrades the old online engine in Beijing")
+        check(migrated.provider == .custom && migrated.model == "hy-mt-test" && migrated.aliyunBeijingWorkspaceID == "ws-test", "upgrade keeps translation and workspace settings")
+        let original = try JSONDecoder().decode(RecognitionEngine.self, from: Data(#""Paraformer Realtime v2（在线）""#.utf8))
+        check(original == .qwenAudioStreaming, "old meeting engine identifiers still decode")
+        let komixLegacy = try JSONDecoder().decode(RecognitionEngine.self, from: Data(#""Whisper Medium KomixV2""#.utf8))
+        check(komixLegacy == .whisperTurbo, "removed KomixV2 migrates cleanly to Whisper Turbo")
+        check(LocalModel.all.count == 3, "three independent downloads")
+        check(Set(LocalModel.all.map(\.installedFile)).count == 3, "separate model paths")
         check(LocalModel.find(.apple) == nil, "Apple assets managed by the system")
         check(LocalModel.find(.whisperTurbo)?.fileURL == WhisperEngine.modelURL, "existing Turbo path retained")
         for item in LocalModel.all {
@@ -25,7 +35,6 @@ import CryptoKit
             job.recognitionEngine = item.engine
             check(try JSONDecoder().decode(AudioJob.self, from: JSONEncoder().encode(job)).recognitionEngine == item.engine, "queued job preserves chosen engine")
         }
-        check(!RecognitionEngine.whisperKomix.supports("en-US") && RecognitionEngine.whisperKomix.supports("ko-KR"), "Korean fine-tune language gate")
         for engine in [RecognitionEngine.qwenASR, .whisperLarge, .whisperTurbo] {
             check(MeetingLanguage.allCases.allSatisfy { engine.supports($0.rawValue) }, "multilingual engines support current selector")
         }
@@ -69,7 +78,7 @@ import CryptoKit
         }
         worker.stop()
         let launches = try String(contentsOf: source.appendingPathExtension("launches"), encoding: .utf8).split(separator: "\n")
-        check(launches.count == 4, "one resident worker per engine, replaced on selection change")
+        check(launches.count == 3, "one resident worker per engine, replaced on selection change")
         print("PASS \(checks) local-model checks")
     }
 }

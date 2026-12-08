@@ -17,11 +17,17 @@ final class AppModel: ObservableObject {
     @Published var isReconnecting = false
     let appUpdates = AppUpdateController()
     let audioLevel = AudioLevelPresentation()
-    let spoken = SpokenPlayback()
+    let spoken: SpokenPlayback
     private var spokenOrder: [UUID] = []
     private static let audioMemoryLimit = 64 * 1024 * 1024
+    private static let refinableAudioLimit = 16 * 1024 * 1024
+    private static let maxRefinableAudioBytes = 16_000 * 2 * 22
+    private static let provisionalTimeout: TimeInterval = 12
     private var pendingAudio: [UUID: Data] = [:]
     private var pendingAudioBytes = 0
+    private var refinableAudio: [UUID: Data] = [:]
+    private var refinableAudioBytes = 0
+    private var refiningTasks: [UUID: Task<Void, Never>] = [:]
     var level: Double {
         get { audioLevel.value }
         set { audioLevel.value = newValue }
@@ -40,8 +46,13 @@ final class AppModel: ObservableObject {
     @Published var startedAt: Date?
     @Published var checkingAPI = false
     @Published var apiResult = ""
+    @Published var checkingPreTranslateAPI = false
+    @Published var preTranslateAPIResult = ""
     @Published var customKey = ""
+    @Published var preTranslateCustomKey = ""
     @Published var googleKey = ""
+    @Published var aliyunBeijingKey = ""
+    @Published var aliyunSingaporeKey = ""
     @Published var section = "会议翻译"
     @Published private(set) var walkthroughStep: WalkthroughStep?
     @Published var stylePreview = CommandLine.arguments.contains("--ui-preview")
@@ -89,15 +100,33 @@ final class AppModel: ObservableObject {
     @Published var secretsLoading = false
     @Published var keychainNeedsAccess = false
     private var customKeyLoaded = false
+    private var preTranslateCustomKeyLoaded = false
     private var googleKeyLoaded = false
+    private var aliyunBeijingKeyLoaded = false
+    private var aliyunSingaporeKeyLoaded = false
     @Published var isClearing = false
     @Published var floatingFollowsLatest = true
     @Published var mainFollowsLatest = true
+    static let captionPageSize = 200
+    @Published var mainCaptionLimit = captionPageSize
+    @Published var floatingCaptionLimit = captionPageSize
+    private var pendingLiveDraft: (id: UUID, date: Date, original: String, translated: String, epoch: UUID)?
+    private var liveDraftFlushTask: Task<Void, Never>?
+    private var lastLiveDraftPublishedAt: TimeInterval = 0
+    private var draftPreTranslateTask: Task<Void, Never>?
+    private var lastDraftPreTranslatedText = ""
+    private var preTranslateCooldownUntil = Date.distantPast
 
     private var store: SessionStore?
     private var diagnostics: Diagnostics?
     private let speech = SpeechRecognition()
     private var capture: AudioCapture?
+    private var liveTranslateClient: LiveTranslateClient?
+    private var cloudASRClient: CloudASRClient?
+    private var pcmStreamContinuation: AsyncStream<Data>.Continuation?
+    private var pcmSenderTask: Task<Void, Never>?
+    private var cloudASRDraftID = UUID()
+    var webSocketDialer: any WebSocketDialing = URLSessionWebSocketDialer()
     private let server = PhoneServer()
     private let bluetooth = BluetoothCaptionServer()
     private var recognitionActive = false
@@ -163,7 +192,7 @@ final class AppModel: ObservableObject {
     }
     var allCaptions: [Caption] {
         var result = jobs.filter { $0.deletedAt == nil }.compactMap { job -> Caption? in
-            if !job.original.isEmpty { return Caption(id: job.id, date: job.created, original: job.original, translated: job.translated) }
+            if !job.original.isEmpty { return Caption(isProvisional: job.isProvisional, id: job.id, date: job.created, original: job.original, translated: job.translated) }
             guard job.stage == .recognize || job.stage == .blocked else { return nil }
             let preview = job.previewText ?? ""
             let cleanPreview = RepeatedText.containsRun(preview) ? "" : preview
@@ -176,7 +205,26 @@ final class AppModel: ObservableObject {
         return result
     }
     var captions: [Caption] {
-        Array(allCaptions.suffix(200))
+        Array(allCaptions.suffix(mainCaptionLimit))
+    }
+    var floatingCaptions: [Caption] {
+        Array(allCaptions.suffix(floatingCaptionLimit))
+    }
+    var hasMoreMainCaptions: Bool {
+        allCaptions.count > mainCaptionLimit
+    }
+    var hasMoreFloatingCaptions: Bool {
+        allCaptions.count > floatingCaptionLimit
+    }
+    func loadMoreMainCaptions() {
+        let total = allCaptions.count
+        guard mainCaptionLimit < total else { return }
+        mainCaptionLimit = min(total, mainCaptionLimit + Self.captionPageSize)
+    }
+    func loadMoreFloatingCaptions() {
+        let total = allCaptions.count
+        guard floatingCaptionLimit < total else { return }
+        floatingCaptionLimit = min(total, floatingCaptionLimit + Self.captionPageSize)
     }
     var status: String {
         if isStarting { return "正在准备收音" }
@@ -185,13 +233,18 @@ final class AppModel: ObservableObject {
         if isRecoveringPipeline { return "识别与翻译正在自动恢复 · 音频继续保存" }
         if isRunning {
             let configuration = captureSettings ?? settings
+            if configuration.liveTranslateEnabled {
+                return "正在实时同传 · 自动识别 → \(configuration.targetLanguage.title)（\(configuration.liveTranslateRegion.shortTitle)）"
+            }
             return "正在收音 · \(MeetingLanguage.sourceName(configuration.language)) → \(configuration.targetLanguage.title)"
         }
         if pendingCount > 0 && (recognitionActive || !translationsActive.isEmpty) { return "正在处理已保存的内容" }
         return pendingCount > 0 ? "已停止收音 · 有待处理内容" : "准备就绪，随时开始"
     }
 
-    init(store providedStore: SessionStore? = nil, settings initialSettings: AppSettings? = nil, startBackgroundWork: Bool = true) {
+    init(store providedStore: SessionStore? = nil, settings initialSettings: AppSettings? = nil,
+         spoken providedSpoken: SpokenPlayback? = nil, startBackgroundWork: Bool = true) {
+        self.spoken = providedSpoken ?? SpokenPlayback()
         if let initialSettings { settings = initialSettings }
         backgroundWorkEnabled = startBackgroundWork
         do {
@@ -244,13 +297,32 @@ final class AppModel: ObservableObject {
             catch { notice = "读取应用列表需要系统录音权限。也可以先选择“全部系统声音”，点击开始后授权。" }
         }
     }
+    func aliyunKey(for region: AliyunRegion) -> String {
+        region == .beijing ? aliyunBeijingKey : aliyunSingaporeKey
+    }
+
+    func aliyunKeyReady(for region: AliyunRegion) -> Bool {
+        region == .beijing
+            ? (aliyunBeijingKeyLoaded || !aliyunBeijingKey.isEmpty)
+            : (aliyunSingaporeKeyLoaded || !aliyunSingaporeKey.isEmpty)
+    }
+
     func saveSettings() {
         guard !secretsLoading else { notice = "请先处理正在等待的 macOS 钥匙串提示，再保存密钥。"; return }
         settings.save()
         do {
             // A denied read must never turn an empty field into deletion of a saved key.
             if customKeyLoaded || !customKey.isEmpty { try SecretStore.write(customKey, account: "custom-api"); customKeyLoaded = true }
+            if preTranslateCustomKeyLoaded || !preTranslateCustomKey.isEmpty { try SecretStore.write(preTranslateCustomKey, account: "pretranslate-custom-api"); preTranslateCustomKeyLoaded = true }
             if googleKeyLoaded || !googleKey.isEmpty { try SecretStore.write(googleKey, account: "google-cloud"); googleKeyLoaded = true }
+            if aliyunBeijingKeyLoaded || !aliyunBeijingKey.isEmpty {
+                try SecretStore.write(aliyunBeijingKey, account: AliyunRegion.beijing.keychainAccount)
+                aliyunBeijingKeyLoaded = true
+            }
+            if aliyunSingaporeKeyLoaded || !aliyunSingaporeKey.isEmpty {
+                try SecretStore.write(aliyunSingaporeKey, account: AliyunRegion.singapore.keychainAccount)
+                aliyunSingaporeKeyLoaded = true
+            }
             notice = "设置已保存，API 密钥存放在 macOS 钥匙串中。"
             retryTranslations()
         } catch { notice = error.localizedDescription }
@@ -262,13 +334,26 @@ final class AppModel: ObservableObject {
         case .googleCloud: return googleKeyLoaded || !googleKey.isEmpty
         }
     }
+    var preTranslateKeyReady: Bool {
+        switch settings.preTranslateProvider {
+        case .googleFree, .indexTranslate: return true
+        case .custom: return preTranslateCustomKeyLoaded || !preTranslateCustomKey.isEmpty
+        case .googleCloud: return googleKeyLoaded || !googleKey.isEmpty
+        }
+    }
     func loadSecrets() {
         guard !CommandLine.arguments.contains("--ui-preview"), !CommandLine.arguments.contains("--connection-check"), !secretsLoading else { return }
         secretsLoading = true
         Task {
             // System keychain authorization can wait for the user. Keep the window responsive.
             let results = await Task.detached(priority: .userInitiated) {
-                (Result { try SecretStore.read("custom-api") }, Result { try SecretStore.read("google-cloud") })
+                (
+                    Result { try SecretStore.read("custom-api") },
+                    Result { try SecretStore.read("google-cloud") },
+                    Result { try SecretStore.read(AliyunRegion.beijing.keychainAccount) },
+                    Result { try SecretStore.read(AliyunRegion.singapore.keychainAccount) },
+                    Result { try SecretStore.read("pretranslate-custom-api") }
+                )
             }.value
             var errors: [String] = []
             switch results.0 {
@@ -279,6 +364,18 @@ final class AppModel: ObservableObject {
             case .success(let value): if googleKey.isEmpty { googleKey = value }; googleKeyLoaded = true
             case .failure(let error): errors.append(error.localizedDescription)
             }
+            switch results.2 {
+            case .success(let value): if aliyunBeijingKey.isEmpty { aliyunBeijingKey = value }; aliyunBeijingKeyLoaded = true
+            case .failure(let error): errors.append(error.localizedDescription)
+            }
+            switch results.3 {
+            case .success(let value): if aliyunSingaporeKey.isEmpty { aliyunSingaporeKey = value }; aliyunSingaporeKeyLoaded = true
+            case .failure(let error): errors.append(error.localizedDescription)
+            }
+            switch results.4 {
+            case .success(let value): if preTranslateCustomKey.isEmpty { preTranslateCustomKey = value }; preTranslateCustomKeyLoaded = true
+            case .failure(let error): errors.append(error.localizedDescription)
+            }
             secretsLoading = false; keychainNeedsAccess = !errors.isEmpty
             if let error = errors.first { notice = error }
             pump()
@@ -287,6 +384,10 @@ final class AppModel: ObservableObject {
 
     func start() {
         guard !languageSelectionLocked, !choosingMeetingDomains else { return }
+        if settings.liveTranslateEnabled {
+            beginCapture()
+            return
+        }
         meetingDomainSelection = settings.terminologyDomains
         choosingMeetingDomains = true
         NSApplication.shared.activate(ignoringOtherApps: true)
@@ -308,26 +409,100 @@ final class AppModel: ObservableObject {
     private func beginCapture() {
         guard !CommandLine.arguments.contains("--connection-check") else { notice = "连接检查模式仅显示测试字幕，不开启收音。请正常重开听桥后使用会议翻译。"; return }
         guard !languageSelectionLocked, storageHealthy, let store else { return }
-        let needsTranslation = settings.language != settings.targetLanguage.rawValue
-        guard !needsTranslation || providerKeyReady else { notice = "请先处理 macOS 钥匙串提示，以读取已保存的翻译密钥；也可在翻译设置中重新读取。"; return }
+        let useLiveTranslate = settings.liveTranslateEnabled
+        let useCloudASR = !useLiveTranslate && settings.recognitionEngine.isCloudStreaming
+        let asrRegion = settings.cloudASRRegion
+        let needsTranslation = !useLiveTranslate && settings.language != settings.targetLanguage.rawValue
+        if useLiveTranslate {
+            guard aliyunKeyReady(for: settings.liveTranslateRegion) else {
+                notice = "请先处理 macOS 钥匙串提示，或到「翻译设置」填写阿里云\(settings.liveTranslateRegion.shortTitle) API Key。"
+                return
+            }
+        } else {
+            if useCloudASR {
+                guard aliyunKeyReady(for: asrRegion) else {
+                    notice = "请先处理 macOS 钥匙串提示，或到「翻译设置」填写阿里云\(asrRegion.shortTitle) API Key。"
+                    return
+                }
+            }
+            guard !needsTranslation || providerKeyReady else { notice = "请先处理 macOS 钥匙串提示，以读取已保存的翻译密钥；也可在翻译设置中重新读取。"; return }
+        }
         isStarting = true; notice = ""; settings.save()
         diagnostics?.record(.captureStart, code: settings.mode == .inPerson ? 0 : 1)
-        Task {
+        Task { [self] in
             do {
                 if let space = try? store.root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage, space < 250_000_000 { throw BridgeError("可用磁盘空间不足 250 MB，请先清理空间。", retryable: false) }
-                if needsTranslation && settings.provider == .custom { _ = try TranslationClient.endpoint(settings.baseURL); guard !settings.model.isEmpty else { throw BridgeError("请先到翻译设置填写模型名称并保存。", retryable: false) } }
-                if needsTranslation && settings.provider == .googleCloud && googleKey.isEmpty { throw BridgeError("请先到翻译设置保存谷歌 Cloud API Key。", retryable: false) }
-                if settings.localRecognition { notice = "正在检查本机识别资源…" }
-                try await speech.authorize(language: settings.language, localOnly: settings.localRecognition, engine: settings.recognitionEngine)
-                speechAuthorized = true; lastRecognitionAt = Date()
-                sessionID = UUID(); captureEpoch = UUID(); captureSettings = settings
-                let engine = makeCapture(settings: settings)
-                capture = engine
-                try await engine.start(settings: settings)
+                if useLiveTranslate {
+                    let region = settings.liveTranslateRegion
+                    let key = aliyunKey(for: region)
+                    let config = LiveTranslateConfig(
+                        region: region,
+                        workspaceID: settings.aliyunWorkspaceID(for: region),
+                        targetLanguage: settings.targetLanguage,
+                        audioEnabled: spoken.enabled,
+                        voice: settings.liveTranslateVoice,
+                        voiceClone: settings.liveTranslateVoiceClone
+                    )
+                    _ = try LiveTranslateProtocol.makeRequest(config: config, apiKey: key)
+                    sessionID = UUID(); captureEpoch = UUID(); captureSettings = settings
+                    spoken.setExternalAudioMode(true)
+                    spokenOrder.removeAll()
+                    let initialAudioEpoch = spoken.externalEpoch
+                    let currentEpoch = captureEpoch
+                    let activeSettings = settings
+                    let client = makeLiveTranslateClient(config: config, apiKey: key,
+                                                         initialAudioEpoch: initialAudioEpoch,
+                                                         captureEpoch: currentEpoch, settings: activeSettings)
+                    liveTranslateClient = client
+                    try await client.start()
+                    startPCMSender { pcm in await client.sendPCM16k(pcm) }
+                    let engine = makeCapture(settings: settings, streamingOnly: true)
+                    capture = engine
+                    try await engine.start(settings: settings)
+                } else {
+                    spoken.setExternalAudioMode(false)
+                    if needsTranslation && settings.provider == .custom { _ = try TranslationClient.endpoint(settings.baseURL); guard !settings.model.isEmpty else { throw BridgeError("请先到翻译设置填写模型名称并保存。", retryable: false) } }
+                    if needsTranslation && settings.provider == .googleCloud && googleKey.isEmpty { throw BridgeError("请先到翻译设置保存谷歌 Cloud API Key。", retryable: false) }
+                    if useCloudASR {
+                        let key = aliyunKey(for: asrRegion)
+                        let workspace = settings.aliyunWorkspaceID(for: asrRegion)
+                        _ = try CloudASRProtocol.makeRequest(region: asrRegion, workspaceID: workspace, apiKey: key)
+                        sessionID = UUID(); captureEpoch = UUID(); captureSettings = settings
+                        cloudASRDraftID = UUID()
+                        let currentEpoch = captureEpoch
+                        let activeSettings = settings
+                        let client = CloudASRClient(region: asrRegion, workspaceID: workspace, apiKey: key,
+                                                   language: settings.language, mode: settings.mode, dialer: webSocketDialer, onAction: { [weak self] action in
+                            Task { @MainActor in self?.handleCloudASRAction(action, epoch: currentEpoch, settings: activeSettings) }
+                        }, onError: { [weak self] message, retryable in
+                            Task { @MainActor in
+                                guard let self, self.captureEpoch == currentEpoch else { return }
+                                self.notice = message
+                                if !retryable && self.isRunning { self.stop() }
+                            }
+                        })
+                        cloudASRClient = client
+                        try await client.start()
+                        startPCMSender { pcm in await client.sendPCM16k(pcm) }
+                        let engine = makeCapture(settings: settings, streamingOnly: true)
+                        capture = engine
+                        try await engine.start(settings: settings)
+                    } else {
+                        if settings.localRecognition { notice = "正在检查本机识别资源…" }
+                        try await speech.authorize(language: settings.language, localOnly: settings.localRecognition, engine: settings.recognitionEngine)
+                        speechAuthorized = true; lastRecognitionAt = Date()
+                        sessionID = UUID(); captureEpoch = UUID(); captureSettings = settings
+                        let engine = makeCapture(settings: settings, streamingOnly: false)
+                        capture = engine
+                        try await engine.start(settings: settings)
+                    }
+                }
                 finalizedWindows.removeAll(); draftCaption = nil; draftText = ""
                 lastAudioAt = Date()
-                spoken.endMeeting()
-                spokenOrder.removeAll()
+                if !useLiveTranslate {
+                    spoken.endMeeting()
+                    spokenOrder.removeAll()
+                }
                 isRunning = true; startedAt = Date(); isStarting = false; notice = ""
                 diagnostics?.record(.captureReady)
                 sleepActivity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiatedAllowingIdleSystemSleep], reason: "听桥正在持续收音和翻译会议")
@@ -335,6 +510,10 @@ final class AppModel: ObservableObject {
             } catch {
                 diagnostics?.record(.captureFailure, code: (error as NSError).code)
                 if let capture { await capture.stop() }; capture = nil
+                await drainPCMSender()
+                if let live = liveTranslateClient { await live.stop(); liveTranslateClient = nil }
+                if let client = cloudASRClient { await client.finish(); cloudASRClient = nil }
+                spoken.setExternalAudioMode(false)
                 isStarting = false; notice = error.localizedDescription
                 publishPhone()
             }
@@ -348,26 +527,69 @@ final class AppModel: ObservableObject {
         spokenOrder.removeAll(); spoken.endMeeting()
         captureRetry?.cancel(); captureRetry = nil
         let old = capture; capture = nil
-        Task {
+        Task { [self] in
+            // 1. Stop capture first so segmenter.flush() yields the final PCM chunk.
             await old?.stop()
+            // 2. Drain all queued & flushed PCM chunks in order before finishing the WebSocket session.
+            await drainPCMSender()
+            // 3. Gracefully finish WebSocket sessions and wait (bounded) for final server events.
+            let oldLive = liveTranslateClient
+            let oldCloudASR = cloudASRClient
+            await oldLive?.stop()
+            await oldCloudASR?.finish()
+            if liveTranslateClient === oldLive { liveTranslateClient = nil }
+            if cloudASRClient === oldCloudASR { cloudASRClient = nil }
+            spoken.setExternalAudioMode(false)
+            clearPendingLiveDraft()
+            cancelDraftPreTranslation()
+            finalizeProvisionalJobs(force: true)
+            draftCaption = nil; draftText = ""
             if let activity = sleepActivity { ProcessInfo.processInfo.endActivity(activity); sleepActivity = nil }
             level = 0; isStopping = false
             persist(); publishPhone(); pump()
         }
     }
 
-    private func makeCapture(settings: AppSettings) -> AudioCapture {
-        let engine = AudioCapture(directory: store!.audio, epoch: captureEpoch)
+    private func startPCMSender(_ send: @escaping @Sendable (Data) async -> Void) {
+        pcmStreamContinuation?.finish()
+        pcmSenderTask?.cancel()
+        let (stream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(80))
+        pcmStreamContinuation = continuation
+        pcmSenderTask = Task {
+            for await pcm in stream {
+                await send(pcm)
+            }
+        }
+    }
+
+    private func drainPCMSender() async {
+        pcmStreamContinuation?.finish()
+        pcmStreamContinuation = nil
+        await pcmSenderTask?.value
+        pcmSenderTask = nil
+    }
+
+    private func makeCapture(settings: AppSettings, streamingOnly: Bool = false) -> AudioCapture {
+        let engine = AudioCapture(directory: store!.audio, epoch: captureEpoch, streamingOnly: streamingOnly)
         let diagnostics = self.diagnostics
         engine.onAudioHealth = { count in diagnostics?.record(.captureAudio, value: count) }
         engine.segmenter.onLevel = { [weak self] value in Task { @MainActor in self?.level = value; self?.lastAudioAt = Date() } }
-        engine.onWindow = { [weak self] window, epoch in
-            if window.isFinal {
-                diagnostics?.record(.audioReady, id: window.id, value: Int(window.duration * 1000))
+        if streamingOnly {
+            let continuation = pcmStreamContinuation
+            let activeEpoch = captureEpoch
+            engine.onPCM16k = { pcm, epoch in
+                guard epoch == activeEpoch else { return }
+                continuation?.yield(pcm)
             }
-            Task { @MainActor in
-                guard let self else { return }
-                self.acceptWindow(window, epoch: epoch, settings: settings)
+        } else {
+            engine.onWindow = { [weak self] window, epoch in
+                if window.isFinal {
+                    diagnostics?.record(.audioReady, id: window.id, value: Int(window.duration * 1000))
+                }
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.acceptWindow(window, epoch: epoch, settings: settings)
+                }
             }
         }
         engine.segmenter.onFailure = { [weak self] message in
@@ -377,6 +599,232 @@ final class AppModel: ObservableObject {
         engine.segmenter.onVADStatus = { [weak self] message in Task { @MainActor in self?.vadStatus = message } }
         engine.onFailure = { [weak self] message in Task { @MainActor in self?.captureFailed(message) } }
         return engine
+    }
+
+    func makeLiveTranslateClient(config: LiveTranslateConfig, apiKey: String, initialAudioEpoch: Int,
+                                 captureEpoch: UUID, settings: AppSettings) -> LiveTranslateClient {
+        LiveTranslateClient(config: config, apiKey: apiKey, dialer: webSocketDialer,
+                            initialAudioEpoch: initialAudioEpoch,
+                            onAction: { [weak self] action in
+            Task { @MainActor in self?.handleLiveTranslateAction(action, epoch: captureEpoch, settings: settings) }
+        }, onError: { [weak self] message, retryable in
+            Task { @MainActor in
+                guard let self, self.captureEpoch == captureEpoch else { return }
+                self.notice = message
+                if !retryable && self.isRunning { self.stop() }
+            }
+        })
+    }
+
+    func attachLiveTranslateForTesting(_ client: LiveTranslateClient?) {
+        liveTranslateClient = client
+    }
+
+    private func clearPendingLiveDraft() {
+        liveDraftFlushTask?.cancel()
+        liveDraftFlushTask = nil
+        pendingLiveDraft = nil
+    }
+
+    private func applyLiveTranslateDraft(id: UUID, date: Date, original: String, translated: String) {
+        lastLiveDraftPublishedAt = ProcessInfo.processInfo.systemUptime
+        draftText = original
+        draftCaption = Caption(isDraft: true, id: id, date: date, original: original, translated: translated)
+        publishPhone()
+    }
+
+    private func scheduleLiveTranslateDraft(id: UUID, date: Date, original: String, translated: String, epoch: UUID) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if liveDraftFlushTask == nil && (now - lastLiveDraftPublishedAt) >= 0.09 {
+            pendingLiveDraft = nil
+            applyLiveTranslateDraft(id: id, date: date, original: original, translated: translated)
+            return
+        }
+        pendingLiveDraft = (id, date, original, translated, epoch)
+        guard liveDraftFlushTask == nil else { return }
+        liveDraftFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.liveDraftFlushTask = nil
+            guard let pending = self.pendingLiveDraft else { return }
+            self.pendingLiveDraft = nil
+            guard pending.epoch == self.captureEpoch else { return }
+            self.applyLiveTranslateDraft(id: pending.id, date: pending.date, original: pending.original, translated: pending.translated)
+        }
+    }
+
+    func handleLiveTranslateAction(_ action: LiveTranslateAction, epoch: UUID, settings: AppSettings) {
+        guard epoch == captureEpoch else { return }
+        switch action {
+        case .draft(let id, let date, let original, let translated):
+            if Self.skipsRecognition(original, language: MeetingLanguage.korean.rawValue) { return }
+            scheduleLiveTranslateDraft(id: id, date: date, original: original, translated: translated, epoch: epoch)
+        case .commit(let id, let date, let original, let translated):
+            if pendingLiveDraft?.id == id { clearPendingLiveDraft() }
+            if draftCaption?.id == id { draftCaption = nil; draftText = "" }
+            if Self.skipsRecognition(original, language: MeetingLanguage.korean.rawValue) {
+                publishPhone()
+                return
+            }
+            if let index = jobs.firstIndex(where: { $0.id == id && $0.deletedAt == nil }) {
+                if !original.isEmpty { jobs[index].original = original }
+                if !translated.isEmpty { jobs[index].translated = translated }
+                jobs[index].stage = .done
+            } else {
+                var job = AudioJob(id: id, sessionID: sessionID, created: date, audioFile: "", language: settings.language,
+                                   localRecognition: false, targetLanguage: settings.targetLanguage, recognitionEngine: nil)
+                job.stage = .done
+                job.original = original
+                job.translated = translated
+                jobs.append(job)
+            }
+            persist()
+            publishPhone()
+        case .audio(let pcm, let sampleRate, let audioEpoch, let captionID):
+            _ = spoken.enqueueExternalAudio(pcm, sampleRate: sampleRate, epoch: audioEpoch, captionID: captionID)
+        case .resetAudio(let audioEpoch):
+            spoken.resetExternalAudio(epoch: audioEpoch)
+        case .status(let message):
+            notice = message
+        }
+    }
+
+    private func cancelDraftPreTranslation() {
+        draftPreTranslateTask?.cancel()
+        draftPreTranslateTask = nil
+        lastDraftPreTranslatedText = ""
+    }
+
+    private func scheduleDraftPreTranslation(id: UUID, text: String, language: String, targetLanguage: MeetingLanguage) {
+        guard backgroundWorkEnabled, isRunning, settings.useTwoStageTranslation, preTranslateKeyReady,
+              Date() >= preTranslateCooldownUntil,
+              language != targetLanguage.rawValue else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, trimmed != lastDraftPreTranslatedText else { return }
+        draftPreTranslateTask?.cancel()
+        let preSettings = settings.preTranslationSettings
+        let key = preSettings.provider == .googleCloud ? googleKey : preTranslateCustomKey
+        let delayNs: UInt64 = preSettings.provider == .googleFree ? 1_200_000_000 : 650_000_000
+        let epoch = captureEpoch
+        draftPreTranslateTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard let self, !Task.isCancelled, self.captureEpoch == epoch, self.draftCaption?.id == id else { return }
+            self.lastDraftPreTranslatedText = trimmed
+            do {
+                let translated = try await TranslationClient(settings: preSettings, key: key)
+                    .translate(trimmed, language: language, targetLanguage: targetLanguage)
+                guard !Task.isCancelled, self.captureEpoch == epoch, self.draftCaption?.id == id else { return }
+                self.draftCaption?.translated = translated
+                self.publishPhone()
+            } catch {
+                if !Task.isCancelled {
+                    self.preTranslateCooldownUntil = Date().addingTimeInterval(30)
+                }
+            }
+        }
+    }
+
+    func handleCloudASRAction(_ action: CloudASRAction, epoch: UUID, settings: AppSettings) {
+        guard epoch == captureEpoch else { return }
+        switch action {
+        case .draft(let text):
+            guard !Self.skipsRecognition(text, language: settings.language) else { return }
+            guard draftCaption?.id != cloudASRDraftID || draftCaption?.original != text else { return }
+            let date = draftCaption?.id == cloudASRDraftID ? draftCaption?.date ?? Date() : Date()
+            let carried = draftCaption?.id == cloudASRDraftID ? (draftCaption?.translated ?? "") : ""
+            draftCaption = Caption(isDraft: true, id: cloudASRDraftID, date: date, original: text, translated: carried)
+            draftText = text
+            publishPhone()
+            scheduleDraftPreTranslation(id: cloudASRDraftID, text: text, language: settings.language, targetLanguage: settings.targetLanguage)
+        case .commit(let text, _, _, let sentenceKey):
+            let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty, !Self.skipsRecognition(cleaned, language: settings.language) else {
+                if draftCaption?.id == cloudASRDraftID { cancelDraftPreTranslation(); draftCaption = nil; draftText = ""; publishPhone() }
+                return
+            }
+            let id = cloudASRDraftID
+            let carriedTranslation = draftCaption?.id == id ? (draftCaption?.translated ?? "") : ""
+            cancelDraftPreTranslation()
+            cloudASRDraftID = UUID()
+            draftCaption = nil; draftText = ""
+            let sameLanguage = settings.language == settings.targetLanguage.rawValue
+            let looksComplete = !Self.isIncompleteClause(cleaned, language: settings.language)
+            if let prevIndex = jobs.lastIndex(where: { $0.deletedAt == nil }),
+               jobs[prevIndex].isProvisional == true,
+               jobs[prevIndex].sessionID == sessionID,
+               jobs[prevIndex].language == settings.language,
+               jobs[prevIndex].recognitionEngine == .qwenAudioStreaming,
+               (sentenceKey == nil || jobs[prevIndex].cloudSentenceKey == nil || jobs[prevIndex].cloudSentenceKey == sentenceKey),
+               Date().timeIntervalSince(jobs[prevIndex].created) <= Self.provisionalTimeout,
+               (jobs[prevIndex].provisionalMergeCount ?? 0) < 2 {
+                let prevID = jobs[prevIndex].id
+                translationTasks[prevID]?.cancel()
+                let merged = Self.joinClauses(jobs[prevIndex].original, cleaned, language: settings.language)
+                let mergeCount = (jobs[prevIndex].provisionalMergeCount ?? 0) + 1
+                let stillProvisional = isRunning && !looksComplete && mergeCount < 2 && !sameLanguage
+                jobs[prevIndex].original = merged
+                if jobs[prevIndex].cloudSentenceKey == nil { jobs[prevIndex].cloudSentenceKey = sentenceKey }
+                jobs[prevIndex].provisionalMergeCount = mergeCount
+                jobs[prevIndex].isProvisional = stillProvisional ? true : nil
+                jobs[prevIndex].needsFinalTranslation = nil
+                jobs[prevIndex].translated = sameLanguage ? merged : jobs[prevIndex].translated
+                jobs[prevIndex].stage = sameLanguage ? .done : .translate
+                jobs[prevIndex].attempts = 0
+                jobs[prevIndex].retryAfter = .distantPast
+                jobs[prevIndex].error = ""
+                persist()
+                publishPhone()
+                pump()
+                return
+            }
+            var job = AudioJob(id: id, sessionID: sessionID, created: Date(), audioFile: "", language: settings.language,
+                               localRecognition: false, targetLanguage: settings.targetLanguage, recognitionEngine: .qwenAudioStreaming,
+                               terminologyDomains: settings.terminologyDomains)
+            job.original = cleaned
+            job.translated = sameLanguage ? cleaned : carriedTranslation
+            job.stage = sameLanguage ? .done : .translate
+            job.cloudSentenceKey = sentenceKey
+            if !sameLanguage && !carriedTranslation.isEmpty {
+                job.needsFinalTranslation = true
+            }
+            if isRunning && !looksComplete && !sameLanguage {
+                job.isProvisional = true
+                job.provisionalMergeCount = 0
+            }
+            jobs.append(job)
+            if isRunning && spoken.enabled { spokenOrder.append(id) }
+            persist()
+            publishPhone()
+            pump()
+        case .refine(let sentenceKey, let fullText):
+            let cleaned = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sentenceKey.isEmpty, !cleaned.isEmpty, !Self.skipsRecognition(cleaned, language: settings.language) else { return }
+            let targetIndices = jobs.indices.filter {
+                jobs[$0].deletedAt == nil && jobs[$0].sessionID == sessionID
+                    && jobs[$0].recognitionEngine == .qwenAudioStreaming
+                    && jobs[$0].cloudSentenceKey == sentenceKey
+            }
+            guard let firstIndex = targetIndices.first else { return }
+            for idx in targetIndices {
+                translationTasks[jobs[idx].id]?.cancel()
+            }
+            let sameLanguage = settings.language == settings.targetLanguage.rawValue
+            jobs[firstIndex].original = cleaned
+            jobs[firstIndex].isProvisional = nil
+            jobs[firstIndex].needsFinalTranslation = nil
+            jobs[firstIndex].stage = sameLanguage ? .done : .translate
+            if sameLanguage { jobs[firstIndex].translated = cleaned }
+            jobs[firstIndex].attempts = 0
+            jobs[firstIndex].retryAfter = .distantPast
+            jobs[firstIndex].error = ""
+            for idx in targetIndices.dropFirst().reversed() {
+                let removed = jobs.remove(at: idx)
+                spokenOrder.removeAll { $0 == removed.id }
+            }
+            persist()
+            publishPhone()
+            pump()
+        }
     }
 
     private func captureFailed(_ message: String) {
@@ -391,7 +839,8 @@ final class AppModel: ObservableObject {
                 do {
                     try await Task.sleep(nanoseconds: UInt64(min(20, 2 + attempt * 2)) * 1_000_000_000)
                     guard self.isRunning, !Task.isCancelled, let settings = self.captureSettings else { return }
-                    let engine = self.makeCapture(settings: settings)
+                    let streaming = settings.liveTranslateEnabled || settings.recognitionEngine.isCloudStreaming
+                    let engine = self.makeCapture(settings: settings, streamingOnly: streaming)
                     self.capture = engine
                     try await engine.start(settings: settings)
                     if !self.isRunning || Task.isCancelled { await engine.stop(); return }
@@ -441,6 +890,8 @@ final class AppModel: ObservableObject {
             }
         }
         guard !isRecoveringPipeline else { return }
+        if isRunning && captureSettings?.liveTranslateEnabled == true { return }
+        finalizeProvisionalJobs(now: now, force: false)
         drainSpokenTranslations()
         if speechAuthorized, !recognitionActive, !previewActive, let job = jobs.first(where: { $0.deletedAt == nil && $0.stage == .recognize && $0.retryAfter <= now }) {
             recognitionActive = true; recognitionJobID = job.id
@@ -463,9 +914,12 @@ final class AppModel: ObservableObject {
                 } catch { if generation == pipelineGeneration { failed(job.id, error: error) } }
             }
         }
-        while translationsActive.count < (settings.provider == .indexTranslate ? 1 : 2), let job = jobs.first(where: {
-            $0.deletedAt == nil && $0.stage == .translate && $0.retryAfter <= now && !translationsActive.contains($0.id) &&
-                (providerKeyReady || $0.language == $0.resolvedTargetLanguage.rawValue)
+        let maxConcurrent = (settings.provider == .indexTranslate || (settings.hasDistinctPreTranslator && settings.preTranslateProvider == .indexTranslate)) ? 1 : 2
+        while translationsActive.count < maxConcurrent, let job = jobs.first(where: {
+            guard $0.deletedAt == nil && $0.stage == .translate && $0.retryAfter <= now && !translationsActive.contains($0.id) else { return false }
+            if $0.language == $0.resolvedTargetLanguage.rawValue { return true }
+            let usePre = $0.isProvisional == true && settings.hasDistinctPreTranslator && now >= preTranslateCooldownUntil
+            return usePre ? preTranslateKeyReady : providerKeyReady
         }) {
             if RepeatedText.containsRun(job.original) {
                 if let index = jobs.firstIndex(where: { $0.id == job.id }) { jobs[index].stage = .blocked; jobs[index].error = "原文包含异常重复，已停止发送；请检查并重试保留的音频。" }
@@ -474,15 +928,18 @@ final class AppModel: ObservableObject {
             }
             translationsActive.insert(job.id)
             let generation = pipelineGeneration
-            let client = TranslationClient(settings: settings, key: settings.provider == .googleCloud ? googleKey : customKey)
-            let context = (job.translationRepetitionRetries ?? 0) == 0 && (settings.provider == .custom || settings.provider == .indexTranslate)
-                ? TranslationHistory.context(before: job, in: jobs, limit: settings.effectiveTranslationContextCount)
+            let usePre = job.isProvisional == true && settings.hasDistinctPreTranslator && now >= preTranslateCooldownUntil
+            let effectiveSettings = usePre ? settings.preTranslationSettings : settings
+            let apiKey = effectiveSettings.provider == .googleCloud ? googleKey : (usePre ? preTranslateCustomKey : customKey)
+            let client = TranslationClient(settings: effectiveSettings, key: apiKey)
+            let context = (job.translationRepetitionRetries ?? 0) == 0 && (effectiveSettings.provider == .custom || effectiveSettings.provider == .indexTranslate)
+                ? TranslationHistory.context(before: job, in: jobs, limit: effectiveSettings.effectiveTranslationContextCount)
                 : []
-            let supportsHints = settings.provider == .custom || settings.provider == .indexTranslate
-            let useHints = settings.useTerminology && supportsHints && (job.translationRepetitionRetries ?? 0) == 0
-            let recentTerms = useHints && settings.useTerminologyMemory ? TerminologyService.recent(before: job, in: jobs) : []
-            let memory = settings.useTerminologyMemory
-            let selectedDomains = Set(job.terminologyDomains ?? settings.terminologyDomains)
+            let supportsHints = effectiveSettings.provider == .custom || effectiveSettings.provider == .indexTranslate
+            let useHints = effectiveSettings.useTerminology && supportsHints && (job.translationRepetitionRetries ?? 0) == 0
+            let recentTerms = useHints && effectiveSettings.useTerminologyMemory ? TerminologyService.recent(before: job, in: jobs) : []
+            let memory = effectiveSettings.useTerminologyMemory
+            let selectedDomains = Set(job.terminologyDomains ?? effectiveSettings.terminologyDomains)
             translationTasks[job.id] = Task {
                 defer { translationsActive.remove(job.id); translationTasks.removeValue(forKey: job.id); pump() }
                 do {
@@ -492,8 +949,21 @@ final class AppModel: ObservableObject {
                     let translation = try await client.translate(job.original, language: job.language, targetLanguage: job.resolvedTargetLanguage, context: context, terminology: hint)
                     guard !Task.isCancelled, generation == pipelineGeneration else { return }
                     diagnostics?.record(.translationResult, id: job.id)
-                    _ = commitTranslation(translation, for: job.id, generation: generation)
-                } catch { if generation == pipelineGeneration { failed(job.id, error: error) } }
+                    _ = commitTranslation(translation, for: job.id, isPreTranslation: usePre, generation: generation)
+                } catch {
+                    guard generation == pipelineGeneration, !(error is CancellationError), !Task.isCancelled else { return }
+                    if usePre {
+                        // Pre-translator failed (e.g. Google Free 429): cool down pre-translator and fall back to main translator immediately without backoff delay.
+                        preTranslateCooldownUntil = Date().addingTimeInterval(30)
+                        if let idx = jobs.firstIndex(where: { $0.id == job.id && $0.deletedAt == nil }) {
+                            jobs[idx].attempts = 0
+                            jobs[idx].retryAfter = .distantPast
+                            jobs[idx].error = ""
+                        }
+                    } else {
+                        failed(job.id, error: error)
+                    }
+                }
             }
         }
     }
@@ -564,7 +1034,7 @@ final class AppModel: ObservableObject {
     func forgetPhone(_ id: String) { bluetooth.forget(id) }
     private func publishPhone() {
         if phoneEnabled || bluetoothEnabled { diagnostics?.record(.phonePublishStart) }
-        let phoneCaptions = captions.suffix(80).map { caption in
+        let displayable = allCaptions.map { caption in
             // Older phone apps display this slot as the caption's second line.
             guard let recognitionStatus = caption.recognitionStatus else { return caption }
             var display = caption
@@ -572,9 +1042,10 @@ final class AppModel: ObservableObject {
             display.translated = recognitionStatus
             return display
         }
-        let snapshot = PhoneSnapshot(status: status, running: isRunning && !isReconnecting, captions: phoneCaptions, pending: pendingCount)
-        server.publish(snapshot)
-        if bluetoothEnabled { bluetooth.publish(snapshot) }
+        let defaultCaptions = Array(displayable.suffix(Self.captionPageSize))
+        let snapshot = PhoneSnapshot(status: status, running: isRunning && !isReconnecting, captions: defaultCaptions, pending: pendingCount, totalCount: displayable.count, hasMore: displayable.count > defaultCaptions.count)
+        server.publish(snapshot, allCaptions: displayable)
+        if bluetoothEnabled { bluetooth.publish(snapshot, allCaptions: displayable) }
         if phoneEnabled || bluetoothEnabled { diagnostics?.record(.phonePublishEnd) }
     }
     func copyPhoneURL() { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(phoneURL, forType: .string) }
@@ -589,6 +1060,19 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func askCustomAssistant(minutes: Int, question: String) {
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let clamped = min(180, max(1, minutes))
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(12)
+        guard let request = AssistantRequest(action: AssistantAction.custom.rawValue, id: String(id), minutes: clamped, question: trimmed) else { return }
+        assistantReply = AssistantReply(id: request.id, action: .custom, state: .waiting, text: "正在整理最近 \(clamped) 分钟的对话…")
+        requestAssistant(request) { [weak self] reply in
+            guard self?.assistantReply?.id == reply.id else { return }
+            self?.assistantReply = reply
+        }
+    }
+
     private func requestAssistant(_ request: AssistantRequest, deliver: @escaping (AssistantReply) -> Void) {
         var reasoning: String?
         func reply(_ state: AssistantReply.State, _ text: String) {
@@ -597,20 +1081,34 @@ final class AppModel: ObservableObject {
         guard !terminating, !assistantBusy else { reply(.error, "已有一条问答在处理，请稍后再试。"); return }
         let configuration = assistantSettings
         guard configuration.configured else { reply(.error, "请先在 Mac 的「问答大模型设置」填写并保存接口。"); return }
-        let snapshot = AssistantContext.snapshot(from: jobs, session: isRunning ? sessionID : nil, at: Date())
-        let context = snapshot.target
-        guard !context.isEmpty else { reply(.error, "等有正式字幕后，再使用会议助手。"); return }
+        let context: [TranslationContextTurn]
+        let background: [TranslationContextTurn]
+        let minutes = request.minutes ?? 10
+        if request.action == .custom {
+            guard let question = request.question, !question.isEmpty else { reply(.error, "请先输入要提问的问题。"); return }
+            context = AssistantContext.window(from: jobs, minutes: minutes, at: Date())
+            background = []
+            guard !context.isEmpty else { reply(.error, "最近 \(minutes) 分钟内还没有正式字幕，可以调大时间范围后再试。"); return }
+        } else {
+            let snapshot = AssistantContext.snapshot(from: jobs, session: isRunning ? sessionID : nil, at: Date())
+            context = snapshot.target
+            background = snapshot.background
+            guard !context.isEmpty else { reply(.error, "等有正式字幕后，再使用会议助手。"); return }
+        }
         let language = captureSettings?.language ?? jobs.last(where: { $0.deletedAt == nil })?.language ?? settings.language
         let targetLanguage = settings.targetLanguage
         assistantBusy = true
-        reply(.waiting, "正在整理最近的对话…")
+        reply(.waiting, request.action == .custom ? "正在整理最近 \(minutes) 分钟的对话…" : "正在整理最近的对话…")
         assistantTask = Task {
             defer { assistantBusy = false; assistantTask = nil }
             do {
                 let account = try configuration.keyAccountForEndpoint()
                 let key = try await Task.detached { try SecretStore.read(account) }.value
                 try Task.checkCancellation()
-                let output = try await MeetingAssistantClient(settings: configuration, key: key).respond(to: request.action, context: context, language: language, targetLanguage: targetLanguage, background: snapshot.background) { progress in
+                let output = try await MeetingAssistantClient(settings: configuration, key: key).respond(
+                    to: request.action, context: context, language: language, targetLanguage: targetLanguage,
+                    background: background, question: request.question, minutes: request.minutes
+                ) { progress in
                     guard !Task.isCancelled, progress != reasoning else { return }
                     reasoning = progress
                     reply(.waiting, "正在等待正式回答…")
@@ -628,6 +1126,20 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func testPreTranslateAPI() {
+        guard preTranslateKeyReady else { preTranslateAPIResult = "请先完成钥匙串授权，或填写新的预翻译密钥。"; return }
+        checkingPreTranslateAPI = true; preTranslateAPIResult = "正在测试预翻译连接…"
+        let pre = settings.preTranslationSettings
+        let key = pre.provider == .googleCloud ? googleKey : preTranslateCustomKey
+        let client = TranslationClient(settings: pre, key: key)
+        let source: MeetingLanguage = settings.targetLanguage == .english ? .korean : .english
+        let sample = source == .korean ? "회의는 아홉 시에 시작합니다." : "The meeting starts at nine."
+        Task {
+            do { preTranslateAPIResult = "预翻译连接成功：" + (try await client.translate(sample, language: source.rawValue)) }
+            catch { preTranslateAPIResult = error.localizedDescription }
+            checkingPreTranslateAPI = false
+        }
+    }
     func testAPI() {
         guard providerKeyReady else { apiResult = "请先完成钥匙串授权，或填写新的密钥。"; return }
         checkingAPI = true; apiResult = "正在测试…"
@@ -641,6 +1153,17 @@ final class AppModel: ObservableObject {
         }
     }
     func checkRecognitionSupport() {
+        if settings.recognitionEngine.isCloudStreaming {
+            let region = settings.cloudASRRegion
+            if aliyunKey(for: region).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                recognitionInfo = "请先填写并保存阿里云\(region.shortTitle) API Key。"
+            } else if (try? region.cloudASRURL(workspaceID: settings.aliyunWorkspaceID(for: region))) == nil {
+                recognitionInfo = "阿里云\(region.shortTitle) Workspace ID 格式无效。"
+            } else {
+                recognitionInfo = "\(region.shortTitle)配置已就绪，开始收音时连接。"
+            }
+            return
+        }
         guard settings.recognitionEngine == .apple else {
             refreshLocalModels()
             let engine = settings.recognitionEngine
@@ -778,7 +1301,11 @@ final class AppModel: ObservableObject {
         defer { isClearing = false }
         // Advance before awaiting the capture queue: old queued callbacks cannot return.
         captureEpoch = UUID(); sessionID = UUID()
+        clearPendingLiveDraft()
+        cancelDraftPreTranslation()
         previewTask?.cancel(); draftCaption = nil; draftText = ""; draftWindowID = nil; draftStability = DraftStability()
+        mainCaptionLimit = Self.captionPageSize
+        floatingCaptionLimit = Self.captionPageSize
         let ids = Set(visibleJobs.map(\.id))
         removeRecords(ids)
         await capture?.discardPendingAudio(epoch: captureEpoch)
@@ -793,7 +1320,11 @@ final class AppModel: ObservableObject {
         spokenOrder.removeAll { ids.contains($0) }
         spoken.remove(ids)
         if let id = recognitionJobID, ids.contains(id) { recognitionTask?.cancel() }
-        for id in ids { translationTasks[id]?.cancel() }
+        for id in ids {
+            translationTasks[id]?.cancel()
+            refiningTasks[id]?.cancel(); refiningTasks.removeValue(forKey: id)
+            releaseRefinableAudio(id)
+        }
         if let draftCaption, ids.contains(draftCaption.id) { self.draftCaption = nil; draftText = "" }
         stylePreview = false
         notice = "记录已清空，可点击“撤销清空”恢复。"
@@ -830,8 +1361,10 @@ final class AppModel: ObservableObject {
             finalizedWindows.insert(window.id)
             if finalizedWindows.count > 256 { finalizedWindows = [window.id] }
             let preview = draftCaption?.id == window.id ? draftCaption?.original : nil
+            let carriedPreTranslation = draftCaption?.id == window.id ? (draftCaption?.translated ?? "") : ""
+            cancelDraftPreTranslation()
             // Journal the same row before retiring the draft, so there is no gap.
-            acceptCapturedAudio(url: window.url, date: window.date, overlap: window.overlap, epoch: epoch, settings: settings, id: window.id, preview: preview, window: window)
+            acceptCapturedAudio(url: window.url, date: window.date, overlap: window.overlap, epoch: epoch, settings: settings, id: window.id, preview: preview, carriedTranslation: carriedPreTranslation, window: window)
             if draftWindowID == window.id { draftCaption = nil; draftText = "" }
             return
         }
@@ -884,9 +1417,17 @@ final class AppModel: ObservableObject {
             sharedSamples: shared, maximumDuration: maximumDuration) else { throw BridgeError("正在确认接续音频中的新内容。") }
         return resolved
     }
+    nonisolated static func skipsRecognition(_ text: String, language: String) -> Bool {
+        guard language == MeetingLanguage.korean.rawValue else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "감사합니다." { return true }
+        let compact = trimmed.precomposedStringWithCanonicalMapping.lowercased()
+            .filter { !$0.isWhitespace && !$0.isPunctuation }
+        if compact.contains("mbc뉴스김성현입니다") { return true }
+        return false
+    }
     private func skipsRecognition(_ text: String, language: String) -> Bool {
-        language == MeetingLanguage.korean.rawValue
-            && text.trimmingCharacters(in: .whitespacesAndNewlines) == "감사합니다."
+        Self.skipsRecognition(text, language: language)
     }
 
     @discardableResult func commitPreview(_ text: String, window: SpeechWindow, epoch: UUID) -> Bool {
@@ -903,11 +1444,14 @@ final class AppModel: ObservableObject {
               !skipsRecognition(text, language: draft.language) else { return false }
         if draftWindowID != window.id { draftWindowID = window.id; draftStability = DraftStability() }
         draftText = draftStability.update(text)
-        draftCaption = Caption(isDraft: true, id: window.id, date: window.date, original: draftText, translated: "")
+        let carried = draftCaption?.id == window.id ? (draftCaption?.translated ?? "") : ""
+        draftCaption = Caption(isDraft: true, id: window.id, date: window.date, original: draftText, translated: carried)
         capture?.setComplete(MeetingRules.looksComplete(text, language: captureSettings?.language ?? settings.language), id: window.id)
-        publishPhone(); return true
+        publishPhone()
+        scheduleDraftPreTranslation(id: window.id, text: draftText, language: draft.language, targetLanguage: settings.targetLanguage)
+        return true
     }
-    func acceptCapturedAudio(url: URL, date: Date, overlap: Bool, epoch: UUID, settings: AppSettings, id: UUID = UUID(), preview: String? = nil, window: SpeechWindow? = nil) {
+    func acceptCapturedAudio(url: URL, date: Date, overlap: Bool, epoch: UUID, settings: AppSettings, id: UUID = UUID(), preview: String? = nil, carriedTranslation: String = "", window: SpeechWindow? = nil) {
         guard epoch == captureEpoch else { try? FileManager.default.removeItem(at: url); return }
         if let pcm = window?.pcm {
             if let old = pendingAudio.updateValue(pcm, forKey: id) { pendingAudioBytes -= old.count }
@@ -916,6 +1460,10 @@ final class AppModel: ObservableObject {
         var job = AudioJob(id: id, sessionID: sessionID, created: date, audioFile: url.lastPathComponent, language: settings.language,
             localRecognition: settings.localRecognition, targetLanguage: settings.targetLanguage, recognitionEngine: settings.recognitionEngine,
             terminologyDomains: settings.terminologyDomains, previewText: preview, overlap: overlap)
+        if !carriedTranslation.isEmpty {
+            job.translated = carriedTranslation
+            job.needsFinalTranslation = true
+        }
         if let window {
             job.contextSampleCount = window.contextSampleCount; job.audioStartSample = window.audioStartSample
             job.newAudioSampleCount = Int((window.duration * 16000).rounded()); job.audioTimelineID = window.audioTimelineID
@@ -932,6 +1480,100 @@ final class AppModel: ObservableObject {
 
     private func releaseAudio(_ id: UUID) {
         if let pcm = pendingAudio.removeValue(forKey: id) { pendingAudioBytes -= pcm.count }
+    }
+    private func storeRefinableAudio(_ pcm: Data, for id: UUID) {
+        guard !pcm.isEmpty, pcm.count <= Self.maxRefinableAudioBytes else { return }
+        if let old = refinableAudio.removeValue(forKey: id) { refinableAudioBytes -= old.count }
+        while refinableAudioBytes + pcm.count > Self.refinableAudioLimit, let firstKey = refinableAudio.keys.first {
+            if let dropped = refinableAudio.removeValue(forKey: firstKey) { refinableAudioBytes -= dropped.count }
+        }
+        refinableAudio[id] = pcm
+        refinableAudioBytes += pcm.count
+    }
+    private func releaseRefinableAudio(_ id: UUID) {
+        if let pcm = refinableAudio.removeValue(forKey: id) { refinableAudioBytes -= pcm.count }
+    }
+    private func clearAllRefinableAudio() {
+        refiningTasks.values.forEach { $0.cancel() }
+        refiningTasks.removeAll()
+        refinableAudio.removeAll()
+        refinableAudioBytes = 0
+    }
+    private static func isIncompleteClause(_ text: String, language: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if MeetingRules.looksComplete(trimmed, language: language) { return false }
+        let withoutTrailingIndex = trimmed.trimmingCharacters(in: .decimalDigits.union(.whitespaces))
+        if !withoutTrailingIndex.isEmpty, withoutTrailingIndex != trimmed,
+           MeetingRules.looksComplete(withoutTrailingIndex, language: language) {
+            return false
+        }
+        return true
+    }
+    private static func joinClauses(_ left: String, _ right: String, language: String) -> String {
+        let a = left.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = right.trimmingCharacters(in: .whitespacesAndNewlines)
+        if a.isEmpty { return b }
+        if b.isEmpty { return a }
+        if language.hasPrefix("zh") || language.hasPrefix("ja") { return a + b }
+        return a + " " + b
+    }
+    func finalizeProvisionalJobs(now: Date = Date(), force: Bool = false) {
+        var changed = false
+        for index in jobs.indices where jobs[index].deletedAt == nil && jobs[index].isProvisional == true {
+            guard force || now.timeIntervalSince(jobs[index].created) >= Self.provisionalTimeout else { continue }
+            let id = jobs[index].id
+            jobs[index].isProvisional = nil
+            releaseRefinableAudio(id)
+            if jobs[index].needsFinalTranslation == true || jobs[index].stage == .translate {
+                jobs[index].needsFinalTranslation = nil
+                jobs[index].stage = .translate
+                jobs[index].retryAfter = .distantPast
+                jobs[index].attempts = 0
+            }
+            changed = true
+        }
+        if changed {
+            persist()
+            publishPhone()
+            drainSpokenTranslations()
+        }
+    }
+    private func refineMergedAudio(_ combinedPCM: Data, for id: UUID, language: String, localOnly: Bool, engine: RecognitionEngine, generation: Int?) {
+        refiningTasks[id]?.cancel()
+        guard let store else { return }
+        refiningTasks[id] = Task { [weak self] in
+            guard let self else { return }
+            defer { self.refiningTasks.removeValue(forKey: id); self.pump() }
+            do {
+                let dummyURL = store.audio.appendingPathComponent("\(id.uuidString)-refine.wav")
+                let result = try await self.speech.recognizeResult(url: dummyURL, language: language, localOnly: localOnly, engine: engine, retry: false, skipSamples: 0, withTimestamps: false, pcm: combinedPCM)
+                guard !Task.isCancelled, generation == nil || generation == self.pipelineGeneration else { return }
+                let refined = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let idx = self.jobs.firstIndex(where: { $0.id == id && $0.deletedAt == nil }) else { return }
+                if !refined.isEmpty, !RepeatedText.containsRun(refined), !Self.skipsRecognition(refined, language: language) {
+                    self.jobs[idx].original = refined
+                }
+                self.jobs[idx].isProvisional = nil
+                self.jobs[idx].needsFinalTranslation = nil
+                self.jobs[idx].stage = self.jobs[idx].language == self.jobs[idx].resolvedTargetLanguage.rawValue ? .done : .translate
+                if self.jobs[idx].stage == .done { self.jobs[idx].translated = self.jobs[idx].original }
+                self.jobs[idx].attempts = 0
+                self.jobs[idx].retryAfter = .distantPast
+                self.persist()
+                self.publishPhone()
+            } catch {
+                guard !Task.isCancelled, let idx = self.jobs.firstIndex(where: { $0.id == id && $0.deletedAt == nil }) else { return }
+                // Fallback gracefully to the already-merged text if audio re-recognition fails.
+                self.jobs[idx].isProvisional = nil
+                self.jobs[idx].needsFinalTranslation = nil
+                self.jobs[idx].stage = self.jobs[idx].language == self.jobs[idx].resolvedTargetLanguage.rawValue ? .done : .translate
+                self.jobs[idx].attempts = 0
+                self.jobs[idx].retryAfter = .distantPast
+                self.persist()
+                self.publishPhone()
+            }
+        }
     }
     @discardableResult func commitRecognition(_ text: String, for id: UUID, generation: Int? = nil) -> Bool {
         commitRecognition(RecognitionResult(text: text), for: id, generation: generation)
@@ -954,21 +1596,82 @@ final class AppModel: ObservableObject {
             failed(id, error: BridgeError("识别未返回可用文字。")); return false
         }
         let text = skipsRecognition(resolved, language: language) ? "" : resolved
+        let rawPCM = pendingAudio[id]
+        let skipBytes = jobs[index].overlap ? min(rawPCM?.count ?? 0, jobs[index].effectiveContextSampleCount * 2) : 0
+        let newPCM = rawPCM.map { skipBytes > 0 ? Data($0.dropFirst(skipBytes)) : $0 } ?? Data()
+
+        // Check if we can merge this segment into an immediately preceding provisional half-sentence.
+        if !text.isEmpty,
+           let prevIndex = jobs[..<index].lastIndex(where: { $0.deletedAt == nil }),
+           jobs[prevIndex].isProvisional == true,
+           jobs[prevIndex].sessionID == jobs[index].sessionID,
+           jobs[prevIndex].language == language,
+           Date().timeIntervalSince(jobs[prevIndex].created) <= Self.provisionalTimeout,
+           (jobs[prevIndex].provisionalMergeCount ?? 0) < 2 {
+            let prevID = jobs[prevIndex].id
+            let mergedText = Self.joinClauses(jobs[prevIndex].original, text, language: language)
+            let mergeCount = (jobs[prevIndex].provisionalMergeCount ?? 0) + 1
+            let prevPCM = refinableAudio[prevID]
+            let combinedPCM: Data? = {
+                guard let prevPCM, !newPCM.isEmpty, prevPCM.count + newPCM.count <= Self.maxRefinableAudioBytes else { return nil }
+                var data = Data(capacity: prevPCM.count + newPCM.count)
+                data.append(prevPCM)
+                data.append(newPCM)
+                return data
+            }()
+            let looksComplete = !Self.isIncompleteClause(text, language: language) || mergeCount >= 2 || (combinedPCM?.count ?? 0) >= 16_000 * 2 * 18
+            let sameLanguage = language == jobs[prevIndex].resolvedTargetLanguage.rawValue
+            translationTasks[prevID]?.cancel()
+            jobs[prevIndex].original = mergedText
+            jobs[prevIndex].provisionalMergeCount = mergeCount
+            jobs[prevIndex].isProvisional = looksComplete ? nil : true
+            jobs[prevIndex].needsFinalTranslation = nil
+            // Remove absorbed child job cleanly without triggering Undo Clear.
+            let absorbed = jobs.remove(at: index)
+            spokenOrder.removeAll { $0 == absorbed.id }
+            if pendingAudio[absorbed.id] != nil { releaseAudio(absorbed.id) }
+            else { store?.removeAudio(absorbed) }
+            if looksComplete {
+                releaseRefinableAudio(prevID)
+                if let combinedPCM, backgroundWorkEnabled && isRunning {
+                    jobs[prevIndex].stage = .done // hold translation until full-audio refinement finishes
+                    persist(); publishPhone()
+                    refineMergedAudio(combinedPCM, for: prevID, language: language, localOnly: jobs[prevIndex].localRecognition, engine: jobs[prevIndex].recognitionEngine ?? settings.recognitionEngine, generation: generation)
+                    return true
+                }
+                jobs[prevIndex].stage = sameLanguage ? .done : .translate
+                if sameLanguage { jobs[prevIndex].translated = mergedText }
+            } else {
+                if let combinedPCM { storeRefinableAudio(combinedPCM, for: prevID) }
+                jobs[prevIndex].stage = sameLanguage ? .done : .translate
+                if sameLanguage { jobs[prevIndex].translated = mergedText }
+            }
+            jobs[prevIndex].attempts = 0; jobs[prevIndex].retryAfter = .distantPast; jobs[prevIndex].error = ""
+            persist(); publishPhone(); return true
+        }
+
         jobs[index].original = text
         jobs[index].previewText = nil; jobs[index].recognitionSuspected = false
         jobs[index].stage = text.isEmpty ? .done : .translate
         jobs[index].attempts = 0; jobs[index].repetitionRetries = nil; jobs[index].error = ""
+        let sameLanguage = language == jobs[index].resolvedTargetLanguage.rawValue
+        if !text.isEmpty && isRunning && !sameLanguage && Self.isIncompleteClause(text, language: language) && newPCM.count <= 16_000 * 2 * 14 {
+            jobs[index].isProvisional = true
+            jobs[index].provisionalMergeCount = 0
+            if !newPCM.isEmpty { storeRefinableAudio(newPCM, for: id) }
+        }
         if persist() {
             if pendingAudio[id] != nil { releaseAudio(id) }
             else { store?.removeAudio(jobs[index]) }
         }
         publishPhone(); return true
     }
-    @discardableResult func commitTranslation(_ text: String, for id: UUID, generation: Int? = nil) -> Bool {
+    @discardableResult func commitTranslation(_ text: String, for id: UUID, isPreTranslation: Bool = false, generation: Int? = nil) -> Bool {
         guard generation == nil || generation == pipelineGeneration else { return false }
         guard let index = jobs.firstIndex(where: { $0.id == id && $0.deletedAt == nil && $0.stage == .translate }) else { return false }
         if RepeatedText.containsTranslationRun(text) { recoverRepeatedTranslation(jobID: id); return false }
         jobs[index].translated = text; jobs[index].stage = .done; jobs[index].error = ""
+        jobs[index].needsFinalTranslation = (isPreTranslation && jobs[index].isProvisional == true) ? true : nil
         persist(); publishPhone()
         drainSpokenTranslations()
         return true
@@ -977,16 +1680,21 @@ final class AppModel: ObservableObject {
     func setSpokenEnabled(_ value: Bool) {
         spokenOrder.removeAll()
         spoken.setEnabled(value)
+        if let liveTranslateClient {
+            let epoch = spoken.externalEpoch
+            Task { await liveTranslateClient.setAudioEnabled(value, audioEpoch: epoch) }
+        }
     }
 
     private func drainSpokenTranslations() {
-        guard isRunning, spoken.enabled else { return }
+        guard isRunning, spoken.enabled, !spoken.externalAudioMode else { return }
         while let id = spokenOrder.first {
             guard let job = jobs.first(where: { $0.id == id && $0.deletedAt == nil }) else {
                 spokenOrder.removeFirst()
                 continue
             }
             guard job.stage == .done || job.stage == .blocked else { return }
+            if job.stage == .done && (job.isProvisional == true || job.needsFinalTranslation == true) { return }
             spokenOrder.removeFirst()
             if job.stage == .done {
                 spoken.offer(id: id, text: job.translated, language: job.resolvedTargetLanguage)
@@ -1054,10 +1762,16 @@ final class AppModel: ObservableObject {
     func waitForPipelineRecovery() async { await pipelineRecovery?.value }
     func shutdown() async {
         terminating = true; isRunning = false
+        clearPendingLiveDraft()
+        cancelDraftPreTranslation()
+        clearAllRefinableAudio()
         spoken.shutdown()
         assistantTask?.cancel()
         timer?.invalidate(); captureRetry?.cancel(); pipelineRecovery?.cancel()
         await capture?.stop(); capture = nil
+        await drainPCMSender()
+        await liveTranslateClient?.stop(); liveTranslateClient = nil
+        await cloudASRClient?.finish(); cloudASRClient = nil
         // Segment callbacks enqueue main-actor jobs; give those jobs a chance to journal.
         await Task.yield()
         previewTask?.cancel(); WhisperEngine.shared.stop()

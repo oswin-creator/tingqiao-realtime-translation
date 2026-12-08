@@ -17,7 +17,6 @@ final class SpeechRecognition {
 
     func authorize(language: String, localOnly: Bool, engine: RecognitionEngine = .apple) async throws {
         if engine.isLocalModel {
-            guard engine.supports(language) else { throw BridgeError("Whisper Medium KomixV2 用于韩语识别，请选择韩语或其他识别引擎。", retryable: false) }
             try await WhisperEngine.shared.prepare(engine: engine); return
         }
         if try await usesModernSpeech(language: language, localOnly: localOnly) { return }
@@ -42,7 +41,6 @@ final class SpeechRecognition {
     func recognizeResult(url: URL, language: String, localOnly: Bool, engine: RecognitionEngine = .apple,
                          retry: Bool = false, skipSamples: Int = 0, withTimestamps: Bool = false, pcm: Data? = nil) async throws -> RecognitionResult {
         if engine.isLocalModel {
-            guard engine.supports(language) else { throw BridgeError("Whisper Medium KomixV2 用于韩语识别，请选择韩语或其他识别引擎。", retryable: false) }
             return try await WhisperEngine.shared.recognizeResult(url: url, language: language, retry: retry, engine: engine,
                 skipSamples: skipSamples, withTimestamps: withTimestamps, pcm: pcm)
         }
@@ -76,7 +74,6 @@ final class SpeechRecognition {
 
     func recognize(url: URL, language: String, localOnly: Bool, engine: RecognitionEngine = .apple, retry: Bool = false) async throws -> String {
         if engine.isLocalModel {
-            guard engine.supports(language) else { throw BridgeError("Whisper Medium KomixV2 用于韩语识别，请选择韩语或其他识别引擎。", retryable: false) }
             return try await WhisperEngine.shared.recognize(url: url, language: language, retry: retry, engine: engine)
         }
         if #available(macOS 26.0, *), try await usesModernSpeech(language: language, localOnly: localOnly) {

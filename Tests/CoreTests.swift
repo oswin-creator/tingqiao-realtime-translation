@@ -174,14 +174,16 @@ struct CoreTests {
             let body = try requestBody(request)
             let messages = body["messages"] as! [[String: String]]
             check(messages.count == 2 && messages[0]["role"] == "system" && messages[1]["role"] == "user", "meeting content is data, never extra message roles")
-            let payload = try JSONSerialization.jsonObject(with: Data(messages[1]["content"]!.utf8)) as! [String: Any]
-            let sentHistory = payload["history"] as! [[String: Any]]
-            check(sentHistory.compactMap { $0["original"] as? String } == history.map(\.original), "request carries the four correct earlier originals")
-            check(sentHistory[0]["translation"] as? String == "此前译文 3。" && sentHistory.last?["translation"] == nil, "request includes only existing earlier translations")
-            check(payload["current"] as? String == current.original, "current sentence remains separate from context")
-            check(messages[0]["content"]!.contains("只输出 current 对应的译文"), "instruct model to output current translation only")
-            check(messages[0]["content"]!.contains("英语翻译为自然、准确的法语"), "custom prompt requests the selected language pair")
-            check(!messages[1]["content"]!.contains("Secret from another meeting") && !messages[1]["content"]!.contains("Future sentence"), "no other meeting or later speech in the request")
+            let systemPrompt = messages[0]["content"]!
+            let userContent = messages[1]["content"]!
+            for turn in history {
+                check(userContent.contains(turn.original), "request carries earlier original")
+            }
+            check(userContent.contains("此前译文 3。"), "request includes existing earlier translations")
+            check(userContent.hasPrefix("【上文参考】\n") && userContent.hasSuffix("【待翻译原文】\n" + current.original), "context precedes current sentence in clean text format")
+            check(systemPrompt.contains("只输出【待翻译原文】对应的译文"), "instruct model to output current translation only")
+            check(systemPrompt.contains("英语翻译为自然、准确的法语"), "custom prompt requests the selected language pair")
+            check(!userContent.contains("Secret from another meeting") && !userContent.contains("Future sentence"), "no other meeting or later speech in the request")
             return (200, "{\"choices\":[{\"message\":{\"content\":\"Veuillez l’envoyer demain.\"}}]}")
         }
         var client = TranslationClient(settings: settings, key: "test-only", session: session)
@@ -191,12 +193,50 @@ struct CoreTests {
         settings.useTranslationContext = false
         MockProtocol.handler = { request in
             let messages = try requestBody(request)["messages"] as! [[String: String]]
-            let payload = try JSONSerialization.jsonObject(with: Data(messages[1]["content"]!.utf8)) as! [String: Any]
-            check((payload["history"] as! [Any]).isEmpty, "client enforces disabled context even if history is supplied")
+            let userContent = messages[1]["content"]!
+            check(!userContent.contains("【上文参考】") && !userContent.contains(history[0].original), "client enforces disabled context even if history is supplied")
             return (200, "{\"choices\":[{\"message\":{\"content\":\"请明天发送它。\"}}]}")
         }
         client = TranslationClient(settings: settings, key: "test-only", session: session)
         _ = try await client.translate(current.original, language: "en-US", context: history)
+
+        settings.model = "hy-mt3-pro"
+        settings.useTranslationContext = true
+        let term = TerminologyHint(terms: [["report", "rapport", "fixed"]], termIDs: ["report"], activeCount: 1)
+        let older = TranslationContextTurn(original: "Excluded older sentence.", translation: nil)
+        MockProtocol.handler = { request in
+            let body = try requestBody(request)
+            let messages = body["messages"] as! [[String: String]]
+            check(messages.count == 2 && messages[0]["role"] == "system" && messages[1]["role"] == "user", "Hy-MT3 uses the unified concise prompt")
+            let systemPrompt = messages[0]["content"]!
+            let userContent = messages[1]["content"]!
+            let historyIndex = userContent.range(of: "【上文参考】")?.lowerBound
+            let terminologyIndex = userContent.range(of: "【参考术语】")?.lowerBound
+            let currentIndex = userContent.range(of: "【待翻译原文】")?.lowerBound
+            check(historyIndex != nil && terminologyIndex != nil && currentIndex != nil && historyIndex! < terminologyIndex! && terminologyIndex! < currentIndex!,
+                  "unified prompt places history and terminology before current")
+            check(!userContent.contains(older.original), "Hy-MT3 excludes older turns")
+            check(userContent.contains(term.encoded), "Hy-MT3 includes selected terminology")
+            check(userContent.hasSuffix("【待翻译原文】\n" + current.original), "Hy-MT3 keeps current sentence last")
+            check(systemPrompt.contains("语音识别") && systemPrompt.contains("只输出【待翻译原文】对应的译文"), "unified prompt instructs ASR error tolerance and current-only output")
+            check(systemPrompt.contains("英语翻译为自然、准确的法语"), "unified prompt honors the target language")
+            return (200, "{\"choices\":[{\"message\":{\"content\":\"Veuillez l’envoyer demain.\"}}]}")
+        }
+        client = TranslationClient(settings: settings, key: "test-only", session: session)
+        let hunyuan = try await client.translate(current.original, language: "en-US", context: [older] + history, terminology: term)
+        check(hunyuan == "Veuillez l’envoyer demain.", "Hy-MT3 parses the normal translation response")
+
+        settings.useTranslationContext = false
+        settings.useTerminology = false
+        MockProtocol.handler = { request in
+            let messages = try requestBody(request)["messages"] as! [[String: String]]
+            let userContent = messages[1]["content"]!
+            check(!userContent.contains("【上文参考】") && !userContent.contains(history[0].original), "unified prompt honors disabled context")
+            check(!userContent.contains("【参考术语】"), "unified prompt honors disabled terminology")
+            return (200, "{\"choices\":[{\"message\":{\"content\":\"Veuillez l’envoyer demain.\"}}]}")
+        }
+        client = TranslationClient(settings: settings, key: "test-only", session: session)
+        _ = try await client.translate(current.original, language: "en-US", context: history, terminology: term)
 
         settings.provider = .googleFree
         settings.useTranslationContext = true

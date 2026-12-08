@@ -32,18 +32,18 @@
 | --- | --- |
 | **Two ways to listen** | Capture system or application audio for online meetings, or choose a built-in, USB, or Bluetooth microphone in person. |
 | **16 language choices** | Choose source and target independently. Whisper uses one multilingual model for all choices. |
-| **Your recognition engine** | Apple speech, Whisper Turbo, Whisper Medium KomixV2 (Korean), Whisper Large V3, or Qwen3-ASR-1.7B. Local models are downloaded separately. |
-| **Your translation provider** | Google trial endpoint, Google Cloud Translation, Index-Translate, or a Chat Completions-compatible API. |
+| **Your recognition engine** | Apple speech, Whisper Turbo, Whisper Large V3, Qwen3-ASR-1.7B, or Alibaba Cloud Bailian online ASR & LiveTranslate. Local models are downloaded separately. |
+| **Your translation provider** | Google trial endpoint, Google Cloud Translation, Index-Translate, or a Chat Completions-compatible API (with optional two-stage pre-translation). |
 | **Context that stays in context** | Optionally send the preceding 1–6 segments to the translation model. Only the current segment becomes its subtitle. |
 | **Captions where you need them** | A resizable desktop overlay with font, opacity, pinning, history scrolling, and follow-latest controls. Android receives captions over Wi-Fi or BLE. |
-| **A reply when you ask** | Use five minutes of background to answer all questions in the latest 15 segments, or explain those 15 segments. Answers use the question’s language with a target-language translation. Set 1–3 sentences per answer; returned reasoning can collapse. |
+| **A reply when you ask** | Answer recent questions, explain recent segments, or ask a custom question over the last 1–180 minutes of context. Set 1–3 sentences per answer; returned reasoning can collapse. |
 | **Keep the useful parts** | Local transcript history, individual deletion, clear/undo, and TXT export. Pending audio stays in memory, while confirmed captions are saved locally. |
 
 ### Available languages
 
 English · Korean · Japanese · Simplified Chinese · Traditional Chinese · Spanish · French · German · Portuguese · Italian · Russian · Arabic · Hindi · Indonesian · Vietnamese · Thai.
 
-Apple recognition availability depends on macOS and installed language resources. In **Translation settings → Speech recognition**, check support, open system language settings, or manually install the current SpeechTranscriber language on macOS 26. Multilingual models share their downloaded weights across languages; KomixV2 is restricted to Korean.
+Apple recognition availability depends on macOS and installed language resources. In **Translation settings → Speech recognition**, check support, open system language settings, or manually install the current SpeechTranscriber language on macOS 26. Multilingual models share their downloaded weights across languages.
 
 ## A phone-sized caption screen
 
@@ -62,7 +62,7 @@ The Android app is the caption companion. Recognition, translation requests, API
 
 A five-step tour introduces capture, recognition, translation, phone captions, and the meeting assistant. **Next** opens the relevant menu and scrolls to its controls. Skip or close it at any time, then reopen it from **Usage guide** or the Help menu.
 
-A cost-conscious starting point is **Whisper large-v3-turbo** for local recognition and **Moark / Gitee AI Hy-MT2-30B-A3B** for custom text translation, with four preceding segments of context. The personal usage reference is around **CNY 0.10 for two hours**. This is an estimate based on usage, not an hourly package or a guaranteed minimum. Actual cost depends on speaking volume, context, token usage, and provider prices. [Model and pricing](https://ai.gitee.com/serverless-api?model=Hy-MT2-30B-A3B)
+A cost-conscious starting point is **Whisper large-v3-turbo** for local recognition and a lightweight translation model (such as the **HY-MT** series) via any Chat Completions-compatible API, with four preceding segments of context. Online recognition and real-time translation via Alibaba Cloud Bailian are also available directly from **Translation settings**.
 
 Use a general conversation model, such as DeepSeek, for the separate assistant API. Start with low reasoning effort and a maximum of three sentences. Saved assistant keys show a fixed asterisk placeholder and a saved indicator when you return to settings. The real key stays in Keychain.
 
@@ -83,9 +83,9 @@ In online mode, TingQiao reads playback audio through ScreenCaptureKit and leave
 
 | Platform | Download | Requirements |
 | --- | --- | --- |
-| Mac | [TingQiao 0.2.45 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.45/TingQiao-macOS-arm64-0.2.45.dmg) | Apple silicon, macOS 14+ |
-| Android companion | [TingQiao Captions 0.3.4 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.45/TingQiao-Captions-Android-0.3.4.apk) | Android 8+ |
-| Integrity | [SHA-256 checksums](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.45/SHA256SUMS.txt) | Verify downloaded files |
+| Mac | [TingQiao 0.2.59 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.59/TingQiao-macOS-arm64-0.2.59.dmg) | Apple silicon, macOS 14+ |
+| Android companion | [TingQiao Captions 0.3.6 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.59/TingQiao-Captions-Android-0.3.6.apk) | Android 8+ |
+| Integrity | [SHA-256 checksums](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.59/SHA256SUMS.txt) | Verify downloaded files |
 
 Open the DMG and drag TingQiao to Applications. Install the APK on Android, or scan the Mac's Wi-Fi QR code with a phone camera and read captions directly in the browser. Mac and phone must share the same Wi-Fi for browser access.
 
@@ -93,26 +93,26 @@ The Mac preview uses a stable self-signed release identity and is not Apple-nota
 
 Local ASR weights are downloaded separately from the sources shown in settings. Each model can be removed individually.
 
-## What changed in 0.2.45
+## What changed in 0.2.59
 
-- Incremental SQLite saves and in-memory recognition audio reduce disk writes.
-- Local headphone playback with MeloTTS and Qwen3-TTS, an independent volume slider, and highlighting for the segment being read.
-- Android 0.3.4 uses denser captions, offers a connection check, and polls for captions more often over Wi-Fi while translating.
-- [Release notes](docs/RELEASE-0.2.45.md).
+- Added Alibaba Cloud Bailian online ASR (Qwen3-ASR-Flash / Fun-ASR) and real-time translation (Qwen3-LiveTranslate), plus direct provider links in Translation Settings.
+- Added full-sentence refinement, optional two-stage translation with automatic fallback, and a custom-window meeting assistant action (1–180 minutes).
+- Default 200-caption window with scroll-up pagination across Mac, floating window, Wi-Fi, and BLE; Android 0.3.6 adds instant streaming translation sync.
+- [Release notes](docs/RELEASE-0.2.59.md).
 
-## Recognition models · 0.2.45
+## Recognition models · 0.2.59
 
 | Engine | Download | Installed | Language |
 | --- | --- | --- | --- |
 | Apple system speech | Managed by macOS | Managed by macOS | Depends on system resources |
 | Whisper large-v3-turbo | 1.62 GB | 1.62 GB | Multilingual |
-| Whisper Medium KomixV2 | 3.06 GB | About 1.53 GB | Korean |
 | Whisper Large V3 | 3.10 GB | 3.10 GB | Multilingual |
 | Qwen3-ASR-1.7B Q8 | 2.19 GB | 2.19 GB | Multilingual |
+| Alibaba Cloud Bailian (Online) | Cloud API | Cloud API | Multilingual |
 
-Model weights are not included in the installer. Each download has an installation notice, source link, progress, checksum validation, and an individual removal action. KomixV2 preserves byte-token encoding; existing affected files are repaired on first use without downloading the weights again.
+Model weights are not included in the installer. Each local download has an installation notice, source link, progress, checksum validation, and an individual removal action.
 
-Confirmed endings submit after about 0.7 seconds of silence, other endings after about 1.5 seconds. Continuous speech seeks a pause from 7 seconds, with a 10-second cap. Forced cuts carry 1.5 seconds into the next segment. Repetition checks preserve a usable preview and allow one clean-audio retry. [Release notes](docs/RELEASE-0.2.45.md).
+Confirmed endings submit after about 0.7 seconds of silence, other endings after about 1.5 seconds. Continuous speech seeks a pause from 7 seconds, with a 10-second cap. Forced cuts carry 1.5 seconds into the next segment. Repetition checks preserve a usable preview and allow one clean-audio retry. [Release notes](docs/RELEASE-0.2.59.md).
 
 ## Settings and terminology
 

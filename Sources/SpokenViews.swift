@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import Combine
 
 struct SpokenMeetingToggle: View {
@@ -65,23 +66,6 @@ struct SpokenVolumeControl: View {
     }
 }
 
-struct SpokenCaptionCard: View {
-    let caption: Caption
-    let showOriginal: Bool
-    let fontSize: Double
-    @ObservedObject var reading: SpokenReadingState
-
-    var body: some View {
-        CaptionCard(caption: caption, showOriginal: showOriginal, fontSize: fontSize,
-                    spokenRange: reading.id == caption.id ? reading.range : nil)
-            .overlay(alignment: .topTrailing) {
-                if reading.id == caption.id {
-                    RoundedRectangle(cornerRadius: 16).strokeBorder(Palette.accent.opacity(0.60), lineWidth: 1.5)
-                }
-            }
-    }
-}
-
 private final class SpokenSettingsForm: ObservableObject {
     @Published var installPrompt: SpokenEngine?
     @Published var removing: SpokenEngine?
@@ -94,7 +78,7 @@ struct SpokenSettingsView: View {
     @StateObject private var form = SpokenSettingsForm()
     @Environment(\.workspaceLayout) private var layout
     private var selected: SpokenEngine { playback.settings.engine }
-    private var installed: Bool { downloads.installed.contains(selected.model(for: model.settings.targetLanguage)) }
+    private var installed: Bool { selected.isSystem || downloads.installed.contains(selected.model(for: model.settings.targetLanguage)) }
 
     var body: some View {
         ScrollView {
@@ -125,14 +109,22 @@ struct SpokenSettingsView: View {
             }
             VStack(alignment: .leading, spacing: 10) {
                 Label(selected.detail, systemImage: "waveform").font(.system(size: 12, weight: .medium))
-                if !selected.supportedSystem {
+                if selected.isSystem {
+                    Text(SystemSpeechVoices.availabilitySummary(for: model.settings.targetLanguage))
+                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                    Button("打开系统语音设置 ↗") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }.controlSize(.small)
+                } else if !selected.supportedSystem {
                     Text("此模型需要 \(selected.minimumSystem) 或更新版本。").font(.system(size: 11)).foregroundStyle(Palette.muted)
                 } else {
                     ForEach(selected.components) { engine in
                         modelDownload(engine)
                     }
                 }
-                if !downloads.message.isEmpty { Text(downloads.message).font(.system(size: 11)).foregroundStyle(Palette.muted) }
+                if !selected.isSystem && !downloads.message.isEmpty { Text(downloads.message).font(.system(size: 11)).foregroundStyle(Palette.muted) }
             }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 12))
             SettingsRow(title: "音色") {
@@ -168,6 +160,10 @@ struct SpokenSettingsView: View {
                     Button { playback.refreshOutputs() } label: { Image(systemName: "arrow.clockwise") }
                         .help("刷新耳机列表")
                 }
+            }
+            if model.settings.liveTranslateEnabled {
+                Text("实时同传模式下，云端语音流会共用这里的耳机输出与播报音量；上方本机模型仅在分段模式下生效。")
+                    .font(.system(size: 11)).foregroundStyle(Palette.muted)
             }
             SettingsRow(title: "播放语速") {
                 HStack {

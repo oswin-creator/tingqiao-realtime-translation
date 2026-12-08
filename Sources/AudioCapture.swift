@@ -30,15 +30,21 @@ final class AudioSegmenter {
     private var latestPause = 0
     private let meetingRules: Bool
     private let inMemory: Bool
+    private let streamingOnly: Bool
+    private var streamAccumulator: [Float] = []
+    private static let streamChunkSamples = 1600 // 100ms at 16kHz
     var onWindow: ((SpeechWindow) -> Void)?
     var onSegment: ((URL, Date, Bool) -> Void)?
+    var onPCM16k: ((Data) -> Void)?
     var onLevel: ((Double) -> Void)?
     var onFailure: ((String) -> Void)?
     var onVADStatus: ((String) -> Void)?
-    init(directory: URL, meetingRules: Bool = true, detector: VoiceActivityDetecting? = nil, inMemory: Bool = false) {
+    init(directory: URL, meetingRules: Bool = true, detector: VoiceActivityDetecting? = nil, inMemory: Bool = false, streamingOnly: Bool = false) {
         self.directory = directory; self.meetingRules = meetingRules; self.detector = detector
-        self.inMemory = inMemory
-        samples.reserveCapacity(320000); pendingPCM.reserveCapacity(4096)
+        self.inMemory = inMemory; self.streamingOnly = streamingOnly
+        samples.reserveCapacity(streamingOnly ? 0 : 320000)
+        pendingPCM.reserveCapacity(streamingOnly ? 0 : 4096)
+        if streamingOnly { streamAccumulator.reserveCapacity(Self.streamChunkSamples * 2) }
     }
     // Run on the sample queue before capture starts, not on the UI thread.
     func enableSilero() {
@@ -76,6 +82,19 @@ final class AudioSegmenter {
     // drive pause timing. Every original sample is passed to the segmenter.
     func appendPCM(_ values: [Float]) {
         guard !values.isEmpty else { return }
+        if streamingOnly {
+            let energy = sqrt(values.reduce(0.0) { $0 + Double($1 * $1) } / Double(values.count))
+            if Date().timeIntervalSince(lastMeter) > 0.12 {
+                lastMeter = Date(); onLevel?(min(1, energy * 12))
+            }
+            streamAccumulator.append(contentsOf: values)
+            while streamAccumulator.count >= Self.streamChunkSamples {
+                let chunk = Array(streamAccumulator.prefix(Self.streamChunkSamples))
+                streamAccumulator.removeFirst(Self.streamChunkSamples)
+                onPCM16k?(Self.encodeInt16PCM(chunk))
+            }
+            return
+        }
         guard detector != nil else { consume(values, speech: nil); return }
         pendingPCM.append(contentsOf: values)
         var offset = 0
@@ -149,18 +168,37 @@ final class AudioSegmenter {
     }
 
     func flush() {
+        if streamingOnly {
+            if !streamAccumulator.isEmpty {
+                let tail = streamAccumulator
+                streamAccumulator.removeAll(keepingCapacity: true)
+                onPCM16k?(Self.encodeInt16PCM(tail))
+            }
+            converter = nil; previousFormat = nil
+            return
+        }
         if !pendingPCM.isEmpty { let tail = pendingPCM; pendingPCM.removeAll(keepingCapacity: true); consumeVAD(tail) }
         if !samples.isEmpty { emit(keepOverlap: false) }
         detector?.reset(); vadSpeaking = false; contextSamples.removeAll(keepingCapacity: true)
         converter = nil; previousFormat = nil
     }
     func discard() {
+        streamAccumulator.removeAll(keepingCapacity: true)
         samples.removeAll(keepingCapacity: true)
         silence = 0; voiced = 0; energyVoiced = 0; contextSamples.removeAll(keepingCapacity: true)
         sampleCursor = 0; bufferStartSample = 0; timelineID = UUID(); captureOrigin = nil
         pendingPCM.removeAll(keepingCapacity: true); detector?.reset(); vadSpeaking = false
         windowID = UUID(); lastPreview = 0; complete = false; latestPause = 0
         converter = nil; previousFormat = nil
+    }
+
+    private static func encodeInt16PCM(_ captured: [Float]) -> Data {
+        let pcm = captured.map { sample in
+            guard sample.isFinite else { return Int16(0) }
+            let scaled = (min(1, max(-1, sample)) * 32768).rounded(.toNearestOrEven)
+            return Int16(clamping: Int(scaled)).littleEndian
+        }
+        return pcm.withUnsafeBytes { Data($0) }
     }
 
     private func emit(keepOverlap: Bool, cut: Int? = nil) {
@@ -225,19 +263,23 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureA
     private var healthAt = ProcessInfo.processInfo.systemUptime
     private var healthBuffers = 0
     private var epoch: UUID
+    private let streamingOnly: Bool
     var onSegment: ((URL, Date, Bool, UUID) -> Void)?
     var onWindow: ((SpeechWindow, UUID) -> Void)?
+    var onPCM16k: ((Data, UUID) -> Void)?
     var onFailure: ((String) -> Void)?
     var onAudioHealth: ((Int) -> Void)?
 
-    init(directory: URL, epoch: UUID = UUID()) {
-        segmenter = AudioSegmenter(directory: directory, inMemory: true); self.epoch = epoch
+    init(directory: URL, epoch: UUID = UUID(), streamingOnly: Bool = false) {
+        self.streamingOnly = streamingOnly
+        segmenter = AudioSegmenter(directory: directory, inMemory: true, streamingOnly: streamingOnly); self.epoch = epoch
         super.init()
         segmenter.onSegment = { [weak self] url, date, overlap in
             guard let self else { return }
             self.onSegment?(url, date, overlap, self.epoch)
         }
         segmenter.onWindow = { [weak self] window in guard let self else { return }; self.onWindow?(window, self.epoch) }
+        segmenter.onPCM16k = { [weak self] pcm in guard let self else { return }; self.onPCM16k?(pcm, self.epoch) }
     }
     func setComplete(_ value: Bool, id: UUID) { sampleQueue.async { self.segmenter.setComplete(value, id: id) } }
 
@@ -267,8 +309,10 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureA
     }
 
     func start(settings: AppSettings) async throws {
-        await withCheckedContinuation { continuation in
-            sampleQueue.async { self.segmenter.enableSilero(); continuation.resume() }
+        if !streamingOnly {
+            await withCheckedContinuation { continuation in
+                sampleQueue.async { self.segmenter.enableSilero(); continuation.resume() }
+            }
         }
         if settings.mode == .online {
             let content = try await Self.shareableContent()

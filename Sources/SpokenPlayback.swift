@@ -91,6 +91,7 @@ final class SpokenPlayback: ObservableObject {
     @Published private(set) var canSkip = false
     @Published private(set) var canRetry = false
     @Published private(set) var previewing = false
+    @Published private(set) var externalAudioMode = false
     let downloads = SpokenModelDownloads()
     var diagnostics: Diagnostics?
 
@@ -109,6 +110,10 @@ final class SpokenPlayback: ObservableObject {
     private var rate = 1.0
     private var issue: SpokenPlaybackIssue?
     private var failedLine: SpokenLine?
+    private(set) var externalEpoch = 0
+    private var externalPlaybackID = UUID()
+    private var externalBuffersInFlight = 0
+    private var externalCaptionID: UUID?
     private let makeWorker: (SpokenEngine, Diagnostics?) -> any SpokenSynthesizing
     private let makePlayer: @MainActor (SpokenOutput, Int) throws -> any SpokenPlaying
     private let availableOutputs: () -> [SpokenOutput]
@@ -116,11 +121,11 @@ final class SpokenPlayback: ObservableObject {
     private let monitorsOutputs: Bool
 
     init(settings: SpokenSettings = .load(), makeWorker: @escaping (SpokenEngine, Diagnostics?) -> any SpokenSynthesizing = {
-        SpokenSynthesis(engine: $0, diagnostics: $1)
+        $0.isSystem ? SystemSpokenSynthesis(diagnostics: $1) : SpokenSynthesis(engine: $0, diagnostics: $1)
     }, makePlayer: @escaping @MainActor (SpokenOutput, Int) throws -> any SpokenPlaying = {
         try SpokenAudioPlayer(output: $0, sampleRate: $1)
     }, availableOutputs: @escaping () -> [SpokenOutput] = { SpokenOutput.available() },
-         installed: @escaping (SpokenEngine) -> Bool = { SpokenModelFiles.installed($0) }, monitorsOutputs: Bool = true) {
+         installed: @escaping (SpokenEngine) -> Bool = { $0.isSystem ? true : SpokenModelFiles.installed($0) }, monitorsOutputs: Bool = true) {
         self.settings = settings
         self.makeWorker = makeWorker
         self.makePlayer = makePlayer
@@ -168,8 +173,12 @@ final class SpokenPlayback: ObservableObject {
         guard !previewing else { stopPreview(); return }
         refreshOutputs()
         guard route != nil else { status = "连接并选择耳机后可以试听。"; return }
-        guard settings.engine.supportedSystem, settings.engine.supports(language),
-              installed(settings.engine.model(for: language)) else { status = "请先下载此语言的语音包。"; return }
+        guard settings.engine.supportedSystem else { status = "此模型需要 \(settings.engine.minimumSystem)。"; return }
+        guard settings.engine.supports(language) else {
+            status = settings.engine.isSystem ? "系统缺少\(language.title)朗读音色，请在系统设置中下载。" : "当前播报模型不支持\(language.title)。"
+            return
+        }
+        guard installed(settings.engine.model(for: language)) else { status = "请先下载此语言的语音包。"; return }
         clear()
         previewing = true
         let text: String
@@ -195,10 +204,85 @@ final class SpokenPlayback: ObservableObject {
     ]
 
     func offer(id: UUID, text: String, language: MeetingLanguage) {
-        guard enabled, !previewing, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !externalAudioMode, enabled, !previewing, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard settings.engine.supports(language) else { status = "当前播报模型不支持\(language.title)。"; return }
         lines.append(SpokenLine(id: id, text: text, language: language, availableAt: Date()))
         drive()
+    }
+
+    func setExternalAudioMode(_ active: Bool) {
+        if active != externalAudioMode {
+            externalAudioMode = active
+        }
+        clear()
+        if enabled { drive() }
+    }
+
+    func resetExternalAudio(epoch: Int? = nil) {
+        if let epoch {
+            guard epoch >= externalEpoch else { return }
+            externalEpoch = epoch
+        } else {
+            externalEpoch &+= 1
+        }
+        stopPlaying()
+        if enabled && externalAudioMode { drive() }
+    }
+
+    @discardableResult
+    func enqueueExternalAudio(_ pcm: Data, sampleRate: Int, epoch: Int, captionID: UUID? = nil) -> Bool {
+        guard externalAudioMode, enabled, !previewing, epoch == externalEpoch, !pcm.isEmpty, pcm.count.isMultiple(of: 2) else {
+            return false
+        }
+        if route == nil { refreshOutputs() }
+        guard let route else {
+            setStatus("等待耳机连接")
+            return false
+        }
+        let clip = SpokenClip(pcm: pcm, sampleRate: sampleRate)
+        let starting = externalBuffersInFlight == 0
+        let capturedEpoch = epoch
+        let capturedPlaybackID = externalPlaybackID
+        let completion: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor in self?.playedExternalBuffer(epoch: capturedEpoch, playbackID: capturedPlaybackID) }
+        }
+        do {
+            if starting || player?.matches(route, sampleRate: sampleRate) != true {
+                player?.stop()
+                player = try makePlayer(route, sampleRate)
+                externalBuffersInFlight = 0
+            }
+            guard let player else { throw BridgeError("无法打开耳机输出。") }
+            player.setVolume(settings.volume)
+            if externalBuffersInFlight == 0 {
+                try player.play(clip, speed: 1.0, completion: completion)
+            } else {
+                try player.enqueue(clip, completion: completion)
+            }
+            externalBuffersInFlight += 1
+            if let captionID {
+                externalCaptionID = captionID
+                reading.show(captionID)
+            }
+            setStatus("云端播报中")
+            return true
+        } catch {
+            stopPlaying()
+            issue = .output(error.localizedDescription)
+            setStatus(error.localizedDescription)
+            return false
+        }
+    }
+
+    private func playedExternalBuffer(epoch: Int, playbackID: UUID) {
+        guard externalAudioMode, epoch == externalEpoch, playbackID == externalPlaybackID else { return }
+        externalBuffersInFlight = max(0, externalBuffersInFlight - 1)
+        if externalBuffersInFlight == 0 {
+            externalCaptionID = nil
+            reading.show(nil)
+            player?.finishLine()
+            if enabled { drive() }
+        }
     }
 
     func refreshOutputs() {
@@ -258,6 +342,9 @@ final class SpokenPlayback: ObservableObject {
     }
 
     func clear() {
+        externalEpoch &+= 1
+        externalBuffersInFlight = 0
+        externalCaptionID = nil
         stopPlaying()
         prepared = nil
         lines.removeAll()
@@ -317,6 +404,9 @@ final class SpokenPlayback: ObservableObject {
 
     private func stopPlaying() {
         playing = nil
+        externalPlaybackID = UUID()
+        externalBuffersInFlight = 0
+        externalCaptionID = nil
         reading.show(nil)
         player?.stop()
         player = nil
@@ -339,6 +429,15 @@ final class SpokenPlayback: ObservableObject {
 
     private func drive() {
         guard enabled || previewing else { return }
+        if externalAudioMode && !previewing {
+            if canSkip { canSkip = false }
+            if lag != 0 { lag = 0 }
+            if canRetry { canRetry = false }
+            guard route != nil else { setStatus("等待耳机连接"); return }
+            if let issue { setStatus(issue.message); return }
+            setStatus(externalBuffersInFlight > 0 ? "云端播报中" : "云端语音就绪")
+            return
+        }
         let waiting = lines.count + (prepared == nil ? 0 : 1)
         let skip = !previewing && waiting + (playing == nil ? 0 : 1) > 1
         if canSkip != skip { canSkip = skip }
@@ -541,3 +640,4 @@ final class SpokenPlayback: ObservableObject {
 
     private func setStatus(_ value: String) { if status != value { status = value } }
 }
+
