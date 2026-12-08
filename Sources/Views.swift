@@ -59,13 +59,16 @@ struct RevealableKeyField: View {
 }
 
 struct WorkspaceLayout {
-    var size = CGSize(width: 1260, height: 860)
-    var density: CGFloat { min(1, max(0, (size.height - 640) / 220)) }
-    var width: CGFloat { min(1, max(0, (size.width - 1000) / 260)) }
-    var padding: CGFloat { 16 + 10 * density }
-    var gap: CGFloat { 10 + 8 * density }
-    var sidebarWidth: CGFloat { 176 + 29 * width }
-    var railWidth: CGFloat { 236 + 10 * width }
+    var size = CGSize(width: 1120, height: 740)
+    var compactSidebar: Bool { size.width < 900 }
+    var compactHeight: Bool { size.height < 600 }
+    var narrowControlBar: Bool { size.width < 840 }
+    var density: CGFloat { min(1, max(0, (size.height - 520) / 280)) }
+    var width: CGFloat { min(1, max(0, (size.width - 760) / 420)) }
+    var padding: CGFloat { 12 + 12 * density }
+    var gap: CGFloat { 8 + 8 * density }
+    var sidebarWidth: CGFloat { compactSidebar ? 64 : (164 + 36 * width) }
+    var railWidth: CGFloat { 208 + 34 * width }
 }
 
 private struct WorkspaceLayoutKey: EnvironmentKey {
@@ -82,9 +85,9 @@ extension EnvironmentValues {
 struct MainView: View {
     let model: AppModel
     var body: some View {
-        DeferredWindowLayout(background: NSColor(Palette.canvas)) {
+        DeferredWindowLayout(background: NSColor(Palette.canvas), clampToScreen: true) {
             WorkspaceView(model: model)
-        }.frame(minWidth: 1000, maxWidth: .infinity, minHeight: 640, maxHeight: .infinity)
+        }.frame(minWidth: 720, maxWidth: .infinity, minHeight: 500, maxHeight: .infinity)
             .preferredColorScheme(.light)
     }
 }
@@ -120,7 +123,7 @@ private struct WorkspaceView: View {
         }
         .foregroundStyle(Palette.ink)
         .font(.system(size: 13))
-        .frame(minWidth: 1000, minHeight: 640)
+        .frame(minWidth: 720, minHeight: 500)
         .preferredColorScheme(.light)
         .sheet(isPresented: $model.choosingMeetingDomains) {
             MeetingDomainSelectionView(model: model)
@@ -129,9 +132,11 @@ private struct WorkspaceView: View {
     }
     private func header(_ layout: WorkspaceLayout) -> some View {
         HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(model.section).font(.system(size: 20 + 3 * layout.density, weight: .semibold))
-                Text(subtitle).font(.system(size: 12)).foregroundStyle(Palette.muted)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(model.section).font(.system(size: 18 + 5 * layout.density, weight: .semibold)).lineLimit(1)
+                if !layout.compactHeight {
+                    Text(subtitle).font(.system(size: 12)).foregroundStyle(Palette.muted).lineLimit(1)
+                }
             }
             Spacer()
             Button { model.beginWalkthrough() } label: {
@@ -147,7 +152,7 @@ private struct WorkspaceView: View {
             Label(model.isRunning ? "收音进行中" : "准备就绪", systemImage: model.isRunning ? "waveform" : "checkmark.circle")
                 .font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.mint)
                 .padding(.horizontal, 13).padding(.vertical, 9).background(Palette.mint.opacity(0.08), in: Capsule())
-        }.padding(.horizontal, layout.padding + 4).padding(.top, 18 + 10 * layout.density).padding(.bottom, 12 + 10 * layout.density)
+        }.padding(.horizontal, layout.padding + 4).padding(.top, 12 + 12 * layout.density).padding(.bottom, 8 + 10 * layout.density)
     }
     private var subtitle: String {
         switch model.section {
@@ -227,33 +232,62 @@ struct Sidebar: View {
     @Environment(\.workspaceLayout) private var layout
     let items = [("会议翻译", "waveform"), ("手机字幕", "iphone"), ("语音播报", "headphones"), ("会议记录", "text.book.closed"), ("翻译设置", "slider.horizontal.3"), ("问答大模型设置", "bubble.left.and.bubble.right")]
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 11) {
+        VStack(alignment: layout.compactSidebar ? .center : .leading, spacing: 0) {
+            if layout.compactSidebar {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 13).fill(LinearGradient(colors: [Palette.accent, Color(red: 0.52, green: 0.46, blue: 0.94)], startPoint: .topLeading, endPoint: .bottomTrailing)).frame(width: 36 + 7 * layout.density, height: 36 + 7 * layout.density)
-                    Image(systemName: "waveform").font(.system(size: 20 + 3 * layout.density, weight: .semibold)).foregroundStyle(.white)
+                    RoundedRectangle(cornerRadius: 11).fill(LinearGradient(colors: [Palette.accent, Color(red: 0.52, green: 0.46, blue: 0.94)], startPoint: .topLeading, endPoint: .bottomTrailing)).frame(width: 34, height: 34)
+                    Image(systemName: "waveform").font(.system(size: 17, weight: .semibold)).foregroundStyle(.white)
+                }.padding(.top, 28 + 12 * layout.density).padding(.bottom, 16 + 10 * layout.density)
+                    .help("听桥 TingQiao")
+                ForEach(items, id: \.0) { title, icon in
+                    let label = title == "问答大模型设置" ? "会议助手" : title
+                    Button { model.section = title } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: icon).font(.system(size: 15))
+                                .frame(width: 40, height: 36)
+                                .foregroundStyle(model.section == title ? Palette.accent : Palette.muted)
+                                .background(model.section == title ? .white : .clear, in: RoundedRectangle(cornerRadius: 10))
+                            if title == "手机字幕", model.phoneEnabled {
+                                Circle().fill(Palette.mint).frame(width: 5, height: 5).padding(6)
+                            }
+                        }
+                    }.buttonStyle(.plain).padding(.bottom, 5).help(label).accessibilityLabel(label)
                 }
-                VStack(alignment: .leading, spacing: 3) { Text("听桥").font(.system(size: 23, weight: .bold)); Text("TINGQIAO").font(.system(size: 8, weight: .semibold, design: .rounded)).tracking(2).foregroundStyle(Palette.muted) }
-            }.padding(.top, 32 + 20 * layout.density).padding(.bottom, 20 + 18 * layout.density).padding(.horizontal, 20)
-            Text("工作空间").font(.system(size: 10, weight: .medium)).foregroundStyle(Palette.muted).padding(.leading, 26).padding(.bottom, 12)
-            ForEach(items, id: \.0) { title, icon in
-                Button { model.section = title } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: icon).font(.system(size: 15)).frame(width: 22)
-                        Text(title == "问答大模型设置" ? "会议助手" : title).font(.system(size: 12 + layout.density, weight: model.section == title ? .semibold : .regular)).lineLimit(1)
-                        Spacer()
-                        if title == "手机字幕", model.phoneEnabled { Circle().fill(Palette.mint).frame(width: 5, height: 5) }
-                    }.foregroundStyle(model.section == title ? Palette.accent : Palette.muted)
-                        .padding(.horizontal, 13).padding(.vertical, 10 + 3 * layout.density)
-                        .background(model.section == title ? .white : .clear, in: RoundedRectangle(cornerRadius: 11))
-                }.buttonStyle(.plain).padding(.horizontal, 13).padding(.bottom, 6)
+                Spacer(minLength: 8)
+                Image(systemName: "lock.shield").font(.system(size: 12)).foregroundStyle(Palette.muted)
+                    .padding(.bottom, 16).help("记录保存在这台 Mac")
+            } else {
+                HStack(spacing: 11) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 13).fill(LinearGradient(colors: [Palette.accent, Color(red: 0.52, green: 0.46, blue: 0.94)], startPoint: .topLeading, endPoint: .bottomTrailing)).frame(width: 34 + 8 * layout.density, height: 34 + 8 * layout.density)
+                        Image(systemName: "waveform").font(.system(size: 18 + 4 * layout.density, weight: .semibold)).foregroundStyle(.white)
+                    }
+                    VStack(alignment: .leading, spacing: 3) { Text("听桥").font(.system(size: 21 + 2 * layout.density, weight: .bold)); Text("TINGQIAO").font(.system(size: 8, weight: .semibold, design: .rounded)).tracking(2).foregroundStyle(Palette.muted) }
+                }.padding(.top, 26 + 20 * layout.density).padding(.bottom, 14 + 18 * layout.density).padding(.horizontal, 18)
+                if !layout.compactHeight {
+                    Text("工作空间").font(.system(size: 10, weight: .medium)).foregroundStyle(Palette.muted).padding(.leading, 24).padding(.bottom, 10)
+                }
+                ForEach(items, id: \.0) { title, icon in
+                    Button { model.section = title } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: icon).font(.system(size: 15)).frame(width: 22)
+                            Text(title == "问答大模型设置" ? "会议助手" : title).font(.system(size: 12 + layout.density, weight: model.section == title ? .semibold : .regular)).lineLimit(1)
+                            Spacer()
+                            if title == "手机字幕", model.phoneEnabled { Circle().fill(Palette.mint).frame(width: 5, height: 5) }
+                        }.foregroundStyle(model.section == title ? Palette.accent : Palette.muted)
+                            .padding(.horizontal, 12).padding(.vertical, 8 + 4 * layout.density)
+                            .background(model.section == title ? .white : .clear, in: RoundedRectangle(cornerRadius: 11))
+                    }.buttonStyle(.plain).padding(.horizontal, 12).padding(.bottom, 4 + 2 * layout.density)
+                }
+                Spacer(minLength: 8)
+                if !layout.compactHeight {
+                    HStack {
+                        Image(systemName: "sparkle").foregroundStyle(Palette.accent)
+                        Text("让每一句，都听得懂").font(.system(size: 11, weight: .medium)).lineLimit(1)
+                    }.padding(10 + 5 * layout.density).frame(maxWidth: .infinity, alignment: .leading).background(.white.opacity(0.65), in: RoundedRectangle(cornerRadius: 14)).padding(.horizontal, 12).padding(.bottom, 10)
+                }
+                HStack(spacing: 7) { Image(systemName: "lock.shield"); Text("记录保存在这台 Mac").lineLimit(1) }.font(.system(size: 10)).foregroundStyle(Palette.muted).padding(.leading, 20).padding(.bottom, 14 + 8 * layout.density)
             }
-            Spacer()
-            HStack {
-                Image(systemName: "sparkle").foregroundStyle(Palette.accent)
-                Text("让每一句，都听得懂").font(.system(size: 11, weight: .medium))
-            }.padding(12 + 5 * layout.density).frame(maxWidth: .infinity, alignment: .leading).background(.white.opacity(0.65), in: RoundedRectangle(cornerRadius: 14)).padding(12)
-            HStack(spacing: 7) { Image(systemName: "lock.shield"); Text("记录保存在这台 Mac") }.font(.system(size: 10)).foregroundStyle(Palette.muted).padding(.leading, 23).padding(.bottom, 23)
         }.frame(width: layout.sidebarWidth).background(Palette.sidebar)
     }
 }
@@ -270,7 +304,9 @@ struct MeetingView: View {
                     captionsArea.frame(maxWidth: .infinity, maxHeight: .infinity)
                     AssistantReplyRegion(presentation: model.assistantPresentation, compact: layout.density < 0.4)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                rail.frame(width: layout.railWidth)
+                ScrollView(.vertical, showsIndicators: false) {
+                    rail
+                }.frame(width: layout.railWidth)
             }.frame(maxHeight: .infinity)
             controlBar
         }.padding(layout.padding)
@@ -441,13 +477,15 @@ struct MeetingView: View {
         }
     }
     private var controlBar: some View {
-        HStack(spacing: 12 + 3 * layout.density) {
-            AudioLevelMeter(presentation: model.audioLevel, running: model.isRunning, density: layout.density)
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: 8 + 6 * layout.density) {
+            if !layout.narrowControlBar {
+                AudioLevelMeter(presentation: model.audioLevel, running: model.isRunning, density: layout.density)
+            }
+            VStack(alignment: .leading, spacing: 3) {
                 Text(model.isReconnecting ? "正在恢复声音连接" : model.isRunning ? "正在聆听" : "准备开始会议")
                     .font(.system(size: 12, weight: .medium)).lineLimit(1)
-                Text(model.settings.mode == .online ? "系统声音" : "麦克风收音").font(.system(size: 10)).foregroundStyle(Palette.muted)
-            }
+                Text(model.settings.mode == .online ? "系统声音" : "麦克风收音").font(.system(size: 10)).foregroundStyle(Palette.muted).lineLimit(1)
+            }.layoutPriority(0)
             Spacer(minLength: 4)
             SpokenMeetingToggle(playback: model.spoken, change: model.setSpokenEnabled)
             Toggle("字幕悬浮窗", isOn: Binding(get: { model.floatingVisible }, set: { model.setFloating($0) }))

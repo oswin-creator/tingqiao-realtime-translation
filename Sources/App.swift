@@ -24,7 +24,7 @@ struct TingQiaoApp: App {
     var body: some Scene {
         WindowGroup("听桥") {
             MainView(model: model).onAppear { delegate.model = model }
-        }.windowStyle(.hiddenTitleBar).defaultSize(width: 1260, height: 860)
+        }.windowStyle(.hiddenTitleBar).defaultSize(width: 1120, height: 740)
             .commands {
                 CommandGroup(replacing: .newItem) {}
                 CommandGroup(after: .appInfo) { Button("翻译设置…") { model.section = "翻译设置" }.keyboardShortcut(",", modifiers: .command) }

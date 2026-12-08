@@ -1795,7 +1795,7 @@ final class AppModel: ObservableObject {
                 panel.titlebarAppearsTransparent = true; panel.isMovableByWindowBackground = true
                 panel.isOpaque = false; panel.backgroundColor = .clear
                 panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-                panel.isReleasedWhenClosed = false; panel.minSize = NSSize(width: 560, height: 195)
+                panel.isReleasedWhenClosed = false; panel.minSize = NSSize(width: 420, height: 165)
                 panel.contentView = DeferredResizeContainer(rootView: FloatingCaptions(model: self))
                 let delegate = FloatingWindowDelegate { [weak self] in self?.floatingVisible = false }
                 floatingDelegate = delegate; panel.delegate = delegate
