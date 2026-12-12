@@ -174,13 +174,13 @@ final class MeetingCaptionScrollView: NSScrollView, NSTableViewDataSource, NSTab
                 }
             }
         }
-        if let anchor, !reflow.isEmpty || changedStructure,
+        if let anchor,
            let index = captions.firstIndex(where: { $0.id == anchor.0 }) {
             let rect = table.rect(ofRow: index)
             contentView.scroll(to: NSPoint(x: 0, y: rect.minY + min(anchor.1, rect.height)))
             reflectScrolledClipView(contentView)
         }
-        scrollObserver.configure(follow: following, captions: captions) { [weak self] value in
+        scrollObserver.configure(follow: following, captions: captions, forceFollow: changedStructure || !reflow.isEmpty) { [weak self] value in
             self?.onFollowChanged(value)
         }
     }

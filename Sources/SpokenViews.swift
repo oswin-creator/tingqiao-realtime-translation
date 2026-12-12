@@ -66,8 +66,8 @@ struct SpokenVolumeControl: View {
 }
 
 private final class SpokenSettingsForm: ObservableObject {
-    @Published var installPrompt: SpokenEngine?
     @Published var removing: SpokenEngine?
+    @Published var usesCustomRegion = false
 }
 
 struct SpokenSettingsView: View {
@@ -75,78 +75,156 @@ struct SpokenSettingsView: View {
     @ObservedObject var playback: SpokenPlayback
     @ObservedObject var downloads: SpokenModelDownloads
     @StateObject private var form = SpokenSettingsForm()
-    @Environment(\.workspaceLayout) private var layout
     private var selected: SpokenEngine { playback.settings.engine }
-    private var installed: Bool { selected.isSystem || downloads.installed.contains(selected.model(for: model.settings.targetLanguage)) }
+    private var language: MeetingLanguage { model.settings.targetLanguage }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                modelPanel
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 16) {
+                if selected.isCloud && !model.notice.isEmpty {
+                    NoticeBar(text: model.notice) { model.notice = "" }
+                }
+                SettingsPanel {
+                    Picker("播报方式", selection: playbackMode) {
+                        Text("本地离线播报").tag(false)
+                        Text("云端在线播报").tag(true)
+                    }
+                    .pickerStyle(.segmented).controlSize(.large).labelsHidden().fixedSize()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .disabled(model.languageSelectionLocked)
+                    .animation(.easeOut(duration: 0.18), value: selected.isCloud)
+
+                    if model.settings.liveTranslationProvider == .aliyun {
+                        Label("当前会议由阿里云 Qwen3.8 LiveTranslate 云端播报", systemImage: "info.circle")
+                            .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                    }
+                    if selected.isCloud { azureFields }
+                    else { localFields }
+                }
                 outputPanel
             }
-            .frame(maxWidth: 760)
-            .padding(layout.padding)
-            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 28).padding(.top, 20).padding(.bottom, 24)
         }
+        .tint(Palette.accent)
         .onAppear { playback.refreshOutputs() }
-        .sheet(item: $form.installPrompt) { engine in installSheet(engine) }
-        .confirmationDialog("移除\(form.removing?.componentTitle ?? "模型")？", isPresented: Binding(
-            get: { form.removing != nil }, set: { if !$0 { form.removing = nil } }), titleVisibility: .visible) {
-            if let engine = form.removing {
-                Button("移除下载", role: .destructive) { downloads.remove(engine); form.removing = nil }
-            }
+        .alert("移除本地模型？", isPresented: Binding(
+            get: { form.removing != nil }, set: { if !$0 { form.removing = nil } }), presenting: form.removing) { engine in
+            Button("取消", role: .cancel) { form.removing = nil }
+            Button("移除模型", role: .destructive) { downloads.remove(engine); form.removing = nil }
+        } message: { engine in
+            Text(engine.title)
         }
     }
 
-    private var modelPanel: some View {
-        SettingsPanel(title: "播报模型", subtitle: "选择声音，在耳机里听译文。") {
-            SettingsRow(title: "模型") {
-                Picker("播报模型", selection: setting(\.engine)) {
-                    ForEach(SpokenEngine.allCases) { engine in Text(engine.title).tag(engine) }
-                }.labelsHidden().frame(maxWidth: 250)
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                Label(selected.detail, systemImage: "waveform").font(.system(size: 12, weight: .medium))
-                if selected.isSystem {
-                    Text(SystemSpeechVoices.availabilitySummary(for: model.settings.targetLanguage))
-                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                    Button("打开系统语音设置 ↗") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }.controlSize(.small)
-                } else if !selected.supportedSystem {
-                    Text("此模型需要 \(selected.minimumSystem) 或更新版本。").font(.system(size: 11)).foregroundStyle(Palette.muted)
-                } else {
-                    ForEach(selected.components) { engine in
-                        modelDownload(engine)
-                    }
+    private var playbackMode: Binding<Bool> {
+        Binding(get: { selected.isCloud }, set: { cloud in
+            guard !model.languageSelectionLocked, cloud != selected.isCloud else { return }
+            var settings = playback.settings
+            settings.selectCloudMode(cloud)
+            playback.update(settings)
+        })
+    }
+
+    @ViewBuilder private var localFields: some View {
+        SettingsRow(title: "播报引擎") {
+            Picker("播报引擎", selection: setting(\.engine)) {
+                ForEach(SpokenEngine.localCases) { engine in Text(engine.title).tag(engine) }
+            }.labelsHidden().fixedSize().disabled(model.languageSelectionLocked)
+        }
+        if selected.isSystem {
+            SettingsRow(title: "系统声音") {
+                Button("打开系统语音设置 ↗") {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension")!)
                 }
-                if !selected.isSystem && !downloads.message.isEmpty { Text(downloads.message).font(.system(size: 11)).foregroundStyle(Palette.muted) }
-            }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 12))
-            SettingsRow(title: "音色") {
-                let voices = selected.voices(for: model.settings.targetLanguage)
-                Picker("音色", selection: Binding(get: {
-                    voices.first { $0.id == playback.settings.voices[selected] }?.id ?? ""
-                }, set: { choice in
-                    var settings = playback.settings
-                    settings.voices[selected] = choice.isEmpty ? nil : choice
-                    playback.update(settings)
-                })) {
-                    Text("随目标语言").tag("")
-                    ForEach(voices) { voice in Text(voice.title).tag(voice.id) }
-                }.labelsHidden().frame(maxWidth: 250)
             }
-            if !selected.supports(model.settings.targetLanguage) {
-                Text("此模型暂不支持播报\(model.settings.targetLanguage.title)。").font(.system(size: 11)).foregroundStyle(Palette.accent)
+        } else {
+            SettingsRow(title: "本地模型") {
+                modelDownload(selected)
             }
         }
+        SettingsRow(title: "播报音色") {
+            let engine = selected
+            let voices = engine.voices(for: language)
+            let choices = Binding(get: {
+                voices.first { $0.id == playback.settings.voices[engine] }?.id ?? ""
+            }, set: { choice in
+                var settings = playback.settings
+                settings.voices[engine] = choice.isEmpty ? nil : choice
+                playback.update(settings)
+            })
+            Picker("播报音色", selection: choices) {
+                Text("随译文语言").tag("")
+                ForEach(voices) { voice in Text(voice.title).tag(voice.id) }
+            }.labelsHidden().frame(maxWidth: 280, alignment: .leading).disabled(voices.isEmpty)
+        }
+        if !selected.supports(language) {
+            Text(selected.isSystem ? "系统缺少\(language.title)音色" : "此引擎暂不支持播报\(language.title)")
+                .font(.system(size: 11)).foregroundStyle(Palette.accent)
+        }
+        if !downloads.message.isEmpty {
+            Text(downloads.message).font(.system(size: 11)).foregroundStyle(Palette.muted)
+        }
+    }
+
+    @ViewBuilder private var azureFields: some View {
+        SettingsRow(title: "服务商") {
+            Text(SpokenEngine.azure.title).font(.system(size: 12, weight: .medium)).padding(.top, 6)
+        }
+        SettingsRow(title: "服务地域") { azureRegionField }
+        SettingsRow(title: "API Key") {
+            HStack(spacing: 10) {
+                RevealableKeyField(placeholder: "输入 Azure 语音密钥", text: $model.azureSpeechKey)
+                    .frame(maxWidth: 340).disabled(model.secretsSaving)
+                Button("保存密钥") { model.saveAzureSpeechKey() }
+                    .buttonStyle(.borderedProminent).fixedSize()
+                    .disabled(model.secretsLoading || model.secretsSaving || (!model.azureSpeechKeyLoaded && model.azureSpeechKey.isEmpty))
+            }
+        }
+        SettingsRow(title: "播报音色") {
+            let voices = SpokenEngine.azure.voices(for: language)
+            let currentVoice = playback.settings.voice(for: language)
+            Picker("播报音色", selection: Binding(get: { playback.settings.voice(for: language) }, set: {
+                setting(\.azureVoice).wrappedValue = $0
+            })) {
+                if !voices.contains(where: { $0.id == currentVoice }) {
+                    Text(currentVoice).tag(currentVoice)
+                }
+                ForEach(voices) { voice in Text(voice.title).tag(voice.id) }
+            }.labelsHidden().fixedSize().disabled(model.languageSelectionLocked)
+        }
+        SettingsRow(title: "服务商网页") {
+            VStack(alignment: .leading, spacing: 6) {
+                Link("Azure 门户 ↗", destination: URL(string: "https://portal.azure.com")!)
+                Link("Azure 语音定价与文档 ↗", destination: URL(string: "https://azure.microsoft.com/pricing/details/cognitive-services/speech-services/")!)
+            }.font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.accent)
+        }
+    }
+
+    private var azureRegionField: some View {
+        let region = setting(\.azureRegion)
+        let presets = SpokenSettings.azureRegions
+        let isCustom = form.usesCustomRegion || !presets.contains { $0.id == region.wrappedValue }
+        let choice = Binding(get: { isCustom ? "" : region.wrappedValue }, set: { value in
+            form.usesCustomRegion = value.isEmpty
+            if !value.isEmpty { region.wrappedValue = value }
+        })
+        return VStack(alignment: .leading, spacing: 8) {
+            Picker("服务地域", selection: choice) {
+                ForEach(presets, id: \.id) { item in
+                    Text("\(item.title) · \(item.id)").tag(item.id)
+                }
+                Text("自定义").tag("")
+            }.labelsHidden().fixedSize()
+            if isCustom {
+                TextField("输入 Azure 地域代码", text: region)
+                    .textFieldStyle(.roundedBorder).frame(maxWidth: 280)
+            }
+        }
+        .disabled(model.languageSelectionLocked)
     }
 
     private var outputPanel: some View {
-        SettingsPanel(title: "耳机与语速", subtitle: "耳机断开时自动暂停。") {
+        SettingsPanel(title: "播放设置") {
             SettingsRow(title: "播报耳机") {
                 HStack {
                     Picker("播报耳机", selection: setting(\.outputUID)) {
@@ -160,23 +238,28 @@ struct SpokenSettingsView: View {
                         .help("刷新耳机列表")
                 }
             }
-            if model.settings.liveTranslationProvider == .aliyun {
-                Text("实时同传模式下，云端语音流会共用这里的耳机输出与播报音量；上方本机模型仅在分段模式下生效。")
-                    .font(.system(size: 11)).foregroundStyle(Palette.muted)
-            }
             SettingsRow(title: "播放语速") {
                 HStack {
                     Slider(value: setting(\.rate), in: 0.75...1.35, step: 0.05).frame(maxWidth: 245)
+                        .accessibilityLabel("播放语速")
                     Text(String(format: "%.2f×", playback.settings.rate)).monospacedDigit().frame(width: 52)
                 }
             }
-            SettingsRow(title: "自动语速", detail: "译文积压时适度加快") {
-                Toggle("自动跟随翻译进度", isOn: setting(\.automaticRate)).toggleStyle(.switch)
+            SettingsRow(title: "自动追赶语速") {
+                Toggle("自动追赶语速", isOn: setting(\.automaticRate)).toggleStyle(.switch).labelsHidden()
+            }
+            SettingsRow(title: "播报音量") {
+                HStack {
+                    Slider(value: setting(\.volume), in: 0...1, step: 0.01).frame(maxWidth: 245)
+                        .accessibilityLabel("播报音量")
+                    Text(playback.settings.volume, format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit().frame(width: 52)
+                }
             }
             HStack(spacing: 12) {
-                Button(playback.previewing ? "停止试听" : "用耳机试听") { playback.preview(language: model.settings.targetLanguage) }
-                    .buttonStyle(.borderedProminent).tint(Palette.accent)
-                    .disabled(!installed || !selected.supports(model.settings.targetLanguage) || model.isRunning || model.isStarting || model.isStopping)
+                Button(playback.previewing ? "停止试听" : "用耳机试听") { playback.preview(language: language) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!playback.previewing && !canPreview)
                 if !playback.status.isEmpty {
                     Text(playback.status).font(.system(size: 11)).foregroundStyle(Palette.muted)
                 }
@@ -184,32 +267,54 @@ struct SpokenSettingsView: View {
         }
     }
 
+    private var canPreview: Bool {
+        guard !model.isRunning, !model.isStarting, !model.isStopping,
+              selected.supportedSystem, selected.supports(language) else { return false }
+        return selected.isCloud || selected.isSystem || downloads.installed.contains(selected)
+    }
+
     private func modelDownload(_ engine: SpokenEngine) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let installed = downloads.installed.contains(engine)
+        let busy = downloads.downloading == engine
+        let partial = !installed && downloads.hasModelFiles(engine)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(engine.componentTitle).font(.system(size: 12, weight: .medium))
-                    Text(downloads.installed.contains(engine) ? "已安装" : engine.downloadSize)
+                Label(engine.title, systemImage: installed ? "checkmark.circle.fill" : "shippingbox")
+                    .font(.system(size: 12, weight: .medium))
+                Spacer()
+                if busy {
+                    Button("取消下载") { downloads.cancel() }
+                } else {
+                    if !installed && engine.supportedSystem {
+                        Button(partial ? "补全" : "下载") { downloads.install(engine) }
+                            .buttonStyle(.borderedProminent).disabled(downloads.downloading != nil)
+                    }
+                    if installed || partial {
+                        Button("移除", role: .destructive) { form.removing = engine }
+                            .disabled(playback.enabled || playback.previewing)
+                    }
+                }
+            }
+            if busy, let progress = downloads.progress {
+                ProgressView(value: progress) {
+                    Text(progress < 1 ? "正在下载 · \(Int(progress * 100))%" : "正在安装…")
                         .font(.system(size: 11)).foregroundStyle(Palette.muted)
                 }
-                Spacer()
-                if downloads.downloading == engine {
-                    Button("取消下载") { downloads.cancel() }
-                } else if downloads.installed.contains(engine) {
-                    Button("移除", role: .destructive) { form.removing = engine }
-                        .disabled(playback.enabled || playback.previewing)
-                } else {
-                    Button("下载") { form.installPrompt = engine }
-                        .buttonStyle(.borderedProminent).tint(Palette.accent).disabled(downloads.downloading != nil)
-                }
+            } else {
+                HStack(spacing: 10) {
+                    if !engine.supportedSystem {
+                        Text("需要 \(engine.minimumSystem) 或更新版本")
+                    } else {
+                        Text(installed ? "已安装" : partial ? "待补全" : engine.downloadSize)
+                    }
+                    Link("模型来源 ↗", destination: engine.source).foregroundStyle(Palette.accent)
+                }.font(.system(size: 11)).foregroundStyle(Palette.muted)
             }
-            if downloads.downloading == engine {
-                if let progress = downloads.progress {
-                    ProgressView(value: progress).tint(Palette.accent)
-                    Text("正在下载 · \(Int(progress * 100))%").font(.system(size: 11)).foregroundStyle(Palette.muted)
-                } else { ProgressView("正在安装…").controlSize(.small) }
-            }
-        }.padding(.vertical, 5)
+        }
+        .controlSize(.small)
+        .padding(14)
+        .background(Palette.canvas.opacity(0.8), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Palette.line, lineWidth: 0.5).allowsHitTesting(false))
     }
 
     private func setting<T>(_ key: WritableKeyPath<SpokenSettings, T>) -> Binding<T> {
@@ -218,22 +323,5 @@ struct SpokenSettingsView: View {
             settings[keyPath: key] = $0
             playback.update(settings)
         })
-    }
-
-    private func installSheet(_ engine: SpokenEngine) -> some View {
-        VStack(alignment: .leading, spacing: 15) {
-            Label("下载 \(engine.componentTitle)", systemImage: "arrow.down.circle")
-                .font(.system(size: 20, weight: .semibold)).foregroundStyle(Palette.accent)
-            Text(engine.detail).font(.system(size: 13))
-            Text("下载大小约 \(engine.downloadSize)。安装后可在本机播报。")
-                .font(.system(size: 12)).foregroundStyle(Palette.muted)
-            Link("查看模型与来源 ↗", destination: engine.source).font(.system(size: 12))
-            HStack {
-                Spacer()
-                Button("取消") { form.installPrompt = nil }.keyboardShortcut(.cancelAction)
-                Button("下载并安装") { form.installPrompt = nil; downloads.install(engine) }
-                    .buttonStyle(.borderedProminent).tint(Palette.accent).keyboardShortcut(.defaultAction)
-            }
-        }.padding(24).frame(width: 440).foregroundStyle(Palette.ink).background(.white)
     }
 }

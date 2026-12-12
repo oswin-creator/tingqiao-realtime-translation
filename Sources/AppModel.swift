@@ -27,6 +27,8 @@ final class AppModel: ObservableObject {
     let audioLevel = AudioLevelPresentation()
     let spoken: SpokenPlayback
     private var spokenOrder: [UUID] = []
+    private var liveSpokenPrefixes: [UUID: String] = [:]
+    private var liveSpokenCompleted: Set<UUID> = []
     private static let audioMemoryLimit = 64 * 1024 * 1024
     private static let refinableAudioLimit = 16 * 1024 * 1024
     private static let maxRefinableAudioBytes = 16_000 * 2 * 22
@@ -62,6 +64,8 @@ final class AppModel: ObservableObject {
     @Published var aliyunBeijingKey = ""
     @Published var aliyunSingaporeKey = ""
     @Published var sonioxKey = ""
+    @Published var azureSpeechKey = ""
+    @Published var azureSpeechKeyLoaded = false
     @Published var section = "会议翻译"
     @Published private(set) var walkthroughStep: WalkthroughStep?
     @Published var stylePreview = CommandLine.arguments.contains("--ui-preview")
@@ -87,7 +91,7 @@ final class AppModel: ObservableObject {
     @Published var terminologySetupRequested = false
     @Published var choosingMeetingDomains = false
     @Published var meetingDomainSelection: [String] = []
-    @Published var assistantSettings = AssistantSettings.load()
+    @Published var assistantSettings = AssistantSettings.load() { didSet { publishPhone() } }
     let assistantPresentation = AssistantPresentation()
     var assistantReply: AssistantReply? {
         get { assistantPresentation.reply }
@@ -317,6 +321,7 @@ final class AppModel: ObservableObject {
     init(store providedStore: SessionStore? = nil, settings initialSettings: AppSettings? = nil,
          spoken providedSpoken: SpokenPlayback? = nil, startBackgroundWork: Bool = true) {
         self.spoken = providedSpoken ?? SpokenPlayback()
+        spoken.azureKey = { [weak self] in self?.azureSpeechKey ?? "" }
         if let initialSettings { settings = initialSettings }
         backgroundWorkEnabled = startBackgroundWork
         do {
@@ -390,7 +395,8 @@ final class AppModel: ObservableObject {
             ("google-cloud", googleKey, \.googleKeyLoaded),
             (AliyunRegion.beijing.keychainAccount, aliyunBeijingKey, \.aliyunBeijingKeyLoaded),
             (AliyunRegion.singapore.keychainAccount, aliyunSingaporeKey, \.aliyunSingaporeKeyLoaded),
-            ("soniox-api", sonioxKey, \.sonioxKeyLoaded)
+            ("soniox-api", sonioxKey, \.sonioxKeyLoaded),
+            ("azure-speech-api", azureSpeechKey, \.azureSpeechKeyLoaded)
         ]
         secretsSaving = true
         Task {
@@ -404,6 +410,23 @@ final class AppModel: ObservableObject {
                 }
                 notice = "设置已保存，API 密钥存放在 macOS 钥匙串中。"
                 retryTranslations()
+            } catch { notice = error.localizedDescription }
+        }
+    }
+    func saveAzureSpeechKey() {
+        guard !secretsSaving else { return }
+        guard !secretsLoading else { notice = "请先处理正在等待的 macOS 钥匙串提示，再保存密钥。"; return }
+        guard azureSpeechKeyLoaded || !azureSpeechKey.isEmpty else { return }
+        let key = azureSpeechKey
+        secretsSaving = true
+        Task {
+            defer { secretsSaving = false }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try SecretStore.write(key, account: "azure-speech-api")
+                }.value
+                azureSpeechKeyLoaded = true
+                notice = "Azure 语音密钥已保存到 macOS 钥匙串。"
             } catch { notice = error.localizedDescription }
         }
     }
@@ -434,7 +457,8 @@ final class AppModel: ObservableObject {
                     Result { try SecretStore.read(AliyunRegion.beijing.keychainAccount) },
                     Result { try SecretStore.read(AliyunRegion.singapore.keychainAccount) },
                     Result { try SecretStore.read("pretranslate-custom-api") },
-                    Result { try SecretStore.read("soniox-api") }
+                    Result { try SecretStore.read("soniox-api") },
+                    Result { try SecretStore.read("azure-speech-api") }
                 )
             }.value
             var errors: [String] = []
@@ -460,6 +484,10 @@ final class AppModel: ObservableObject {
             }
             switch results.5 {
             case .success(let value): if sonioxKey.isEmpty { sonioxKey = value }; sonioxKeyLoaded = true
+            case .failure(let error): errors.append(error.localizedDescription)
+            }
+            switch results.6 {
+            case .success(let value): if azureSpeechKey.isEmpty { azureSpeechKey = value }; azureSpeechKeyLoaded = true
             case .failure(let error): errors.append(error.localizedDescription)
             }
             secretsLoading = false; keychainNeedsAccess = !errors.isEmpty
@@ -530,7 +558,7 @@ final class AppModel: ObservableObject {
                     let activeSettings = settings
                     sessionID = UUID(); captureEpoch = UUID(); captureSettings = activeSettings
                     spoken.setExternalAudioMode(liveProvider == .aliyun)
-                    spokenOrder.removeAll()
+                    spokenOrder.removeAll(); liveSpokenPrefixes.removeAll(); liveSpokenCompleted.removeAll()
                     let currentEpoch = captureEpoch
                     let client: any LiveTranslationStreaming
                     if liveProvider == .soniox {
@@ -607,6 +635,7 @@ final class AppModel: ObservableObject {
                 lastAudioAt = Date()
                 if !useLiveTranslate {
                     spoken.endMeeting()
+                    liveSpokenPrefixes.removeAll(); liveSpokenCompleted.removeAll()
                     spokenOrder.removeAll()
                 }
                 let sessionStart = Date()
@@ -635,7 +664,7 @@ final class AppModel: ObservableObject {
         isRunning = false; isStopping = true; isReconnecting = false
         recordSessionEnd(id: sessionID, at: Date())
         diagnostics?.record(.captureStop)
-        spokenOrder.removeAll(); spoken.endMeeting()
+        spokenOrder.removeAll(); liveSpokenPrefixes.removeAll(); liveSpokenCompleted.removeAll(); spoken.endMeeting()
         captureRetry?.cancel(); captureRetry = nil
         let old = capture; capture = nil
         Task { [self] in
@@ -817,6 +846,9 @@ final class AppModel: ObservableObject {
                 return
             }
             if Self.skipsRecognition(original, language: MeetingLanguage.korean.rawValue) { return }
+            if settings.liveTranslationProvider == .soniox {
+                enqueueLiveSpeech(id: id, text: translated, language: settings.targetLanguage, complete: false)
+            }
             scheduleLiveTranslateDraft(id: id, date: date, original: original, translated: translated, epoch: epoch)
         case .commit(let id, let date, let original, let translated):
             if pendingLiveDraft?.id == id { clearPendingLiveDraft() }
@@ -824,6 +856,9 @@ final class AppModel: ObservableObject {
             if Self.skipsRecognition(original, language: MeetingLanguage.korean.rawValue) {
                 publishPhone()
                 return
+            }
+            if settings.liveTranslationProvider == .soniox {
+                enqueueLiveSpeech(id: id, text: translated, language: settings.targetLanguage, complete: true)
             }
             if let index = jobs.firstIndex(where: { $0.id == id && $0.deletedAt == nil }) {
                 if !original.isEmpty { jobs[index].original = original }
@@ -1204,7 +1239,7 @@ final class AppModel: ObservableObject {
             return display
         }
         let defaultCaptions = Array(displayable.suffix(Self.captionPageSize))
-        let snapshot = PhoneSnapshot(status: status, running: isRunning && !isReconnecting, captions: defaultCaptions, pending: pendingCount, totalCount: displayable.count, hasMore: displayable.count > defaultCaptions.count)
+        let snapshot = PhoneSnapshot(status: status, running: isRunning && !isReconnecting, captions: defaultCaptions, pending: pendingCount, totalCount: displayable.count, hasMore: displayable.count > defaultCaptions.count, presetTitle: assistantSettings.presetTitle)
         server.publish(snapshot, allCaptions: displayable)
         if bluetoothEnabled { bluetooth.publish(snapshot, allCaptions: displayable) }
         diagnostics?.record(.phonePublishEnd)
@@ -1220,6 +1255,8 @@ final class AppModel: ObservableObject {
             self?.assistantReply = reply
         }
     }
+
+    func askPresetAssistant() { askAssistant(.preset) }
 
     func askCustomAssistant(minutes: Int, question: String) {
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1241,6 +1278,9 @@ final class AppModel: ObservableObject {
         }
         guard !terminating, !assistantBusy else { reply(.error, "已有一条问答在处理，请稍后再试。"); return }
         let configuration = assistantSettings
+        if request.action == .preset && configuration.presetPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            reply(.error, "请先在「会议助手」设置中填写预设提示词。"); return
+        }
         guard configuration.configured else { reply(.error, "请先在 Mac 的「问答大模型设置」填写并保存接口。"); return }
         let context: [TranslationContextTurn]
         let background: [TranslationContextTurn]
@@ -1250,7 +1290,13 @@ final class AppModel: ObservableObject {
         } else {
             jobs
         }
-        if request.action == .custom {
+        if request.action == .preset {
+            context = configuration.presetScope == .sentences
+                ? AssistantContext.recentSentences(from: contextJobs, count: configuration.presetCount)
+                : AssistantContext.window(from: contextJobs, minutes: configuration.presetCount)
+            background = []
+            guard !context.isEmpty else { reply(.error, "所选范围内还没有正式字幕。"); return }
+        } else if request.action == .custom {
             guard let question = request.question, !question.isEmpty else { reply(.error, "请先输入要提问的问题。"); return }
             context = AssistantContext.window(from: contextJobs, minutes: minutes, at: Date())
             background = []
@@ -1273,7 +1319,7 @@ final class AppModel: ObservableObject {
                 try Task.checkCancellation()
                 let output = try await MeetingAssistantClient(settings: configuration, key: key).respond(
                     to: request.action, context: context, language: language, targetLanguage: targetLanguage,
-                    background: background, question: request.question, minutes: request.minutes
+                    background: background, question: request.question, minutes: request.action == .preset && configuration.presetScope == .minutes ? configuration.presetCount : request.minutes
                 ) { progress in
                     guard !Task.isCancelled, progress != reasoning else { return }
                     reasoning = progress
@@ -1527,7 +1573,7 @@ final class AppModel: ObservableObject {
         clearPendingLiveDraft()
         cancelDraftPreTranslation()
         previewTask?.cancel(); draftCaption = nil; draftText = ""; draftWindowID = nil; draftStability = DraftStability()
-        spokenOrder.removeAll()
+        spokenOrder.removeAll(); liveSpokenPrefixes.removeAll(); liveSpokenCompleted.removeAll()
         mainCaptionLimit = Self.captionPageSize
         floatingCaptionLimit = Self.captionPageSize
         publishPhone()
@@ -2007,13 +2053,38 @@ final class AppModel: ObservableObject {
     }
 
     func setSpokenEnabled(_ value: Bool) {
-        guard settings.liveTranslationProvider != .soniox else { return }
         spokenOrder.removeAll()
         spoken.setEnabled(value)
         if let liveTranslateClient = liveTranslateClient as? LiveTranslateClient {
             let epoch = spoken.externalEpoch
             Task { await liveTranslateClient.setAudioEnabled(value, audioEpoch: epoch) }
         }
+    }
+
+    private func enqueueLiveSpeech(id: UUID, text: String, language: MeetingLanguage, complete: Bool) {
+        guard spoken.enabled, !spoken.externalAudioMode, !liveSpokenCompleted.contains(id) else { return }
+        let prefix = liveSpokenPrefixes[id] ?? ""
+        guard text.hasPrefix(prefix) else { return }
+        let start = text.index(text.startIndex, offsetBy: prefix.count)
+        var segmentStart = start
+        var index = start
+        while index < text.endIndex {
+            let next = text.index(after: index)
+            let character = text[index]
+            if "。！？!?".contains(character) || (character == "." && next < text.endIndex && text[next].isWhitespace) {
+                spoken.enqueueIncremental(captionID: id, text: String(text[segmentStart..<next]),
+                    offsetInCaption: text[..<segmentStart].utf16.count, language: language)
+                segmentStart = next
+            }
+            index = next
+        }
+        if complete && segmentStart < text.endIndex {
+            spoken.enqueueIncremental(captionID: id, text: String(text[segmentStart...]),
+                offsetInCaption: text[..<segmentStart].utf16.count, language: language)
+            segmentStart = text.endIndex
+        }
+        liveSpokenPrefixes[id] = String(text[..<segmentStart])
+        if complete { liveSpokenCompleted.insert(id) }
     }
 
     private func drainSpokenTranslations() {
@@ -2138,7 +2209,7 @@ final class AppModel: ObservableObject {
                 panel.isOpaque = false; panel.backgroundColor = .clear
                 panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
                 panel.isReleasedWhenClosed = false; panel.minSize = NSSize(width: 420, height: 165)
-                panel.contentView = DeferredResizeContainer(rootView: FloatingCaptions(model: self))
+                panel.contentView = DeferredResizeContainer(rootView: FloatingCaptions(model: self), showResizeOutline: true)
                 let delegate = FloatingWindowDelegate { [weak self] in self?.floatingVisible = false }
                 floatingDelegate = delegate; panel.delegate = delegate
                 floating = panel

@@ -84,9 +84,9 @@ Apple 识别范围取决于系统和语言资源。在「翻译设置 → 语音
 
 | 平台 | 下载文件 | 系统要求 |
 | --- | --- | --- |
-| Mac | [听桥 0.3.0 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.0/TingQiao-macOS-arm64-0.3.0.dmg) | Apple 芯片，macOS 14+ |
-| 安卓随身字幕 | [听桥字幕 0.3.6 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.0/TingQiao-Captions-Android-0.3.6.apk) | Android 8+ |
-| 文件校验 | [SHA-256 校验值](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.0/SHA256SUMS.txt) | 可用于核对下载完整性 |
+| Mac | [听桥 0.3.3 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.3/TingQiao-macOS-arm64-0.3.3.dmg) | Apple 芯片，macOS 14+ |
+| 安卓随身字幕 | [听桥字幕 0.3.7 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.3/TingQiao-Captions-Android-0.3.7.apk) | Android 8+ |
+| 文件校验 | [SHA-256 校验值](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.3/SHA256SUMS.txt) | 可用于核对下载完整性 |
 
 Mac 打开 DMG，把听桥拖进「应用程序」。安卓下载 APK 安装。也可以让手机与电脑连接同一个 Wi-Fi，用手机相机扫描 Mac 二维码，在浏览器直接看字幕，无需下载 App。
 
@@ -94,14 +94,14 @@ Mac 测试包使用固定自签名证书，尚未经过 Apple 公证，首次打
 
 本地识别模型在 App 中按需单独下载，每个模型都可单独移除。
 
-## 0.3.0 更新
+## 0.3.3 更新
 
-- 新增 **480p 画面辅助翻译**（阿里云 Qwen3.8 LiveTranslate 专属）：全内存截屏与轻量比对、三档灵敏度、三种检测方式、主界面底栏快捷开关与断线重连补帧。
-- 新增 **Soniox Real-Time Translation**（支持专业术语词库与断线续传），并全面强化阿里云 Qwen3.8 的独立心跳、有声无回音兜底与 15 秒未确认音频回滚补传。
-- 纠偏「语音识别」为「本地 / 单独识别」与「云端一体化实时翻译」双栏分段，打磨整体视觉质感与克制微交互；悬浮窗切换 `NSTableView` 消除卡死，新版「会议记录」按场次折叠展示精确起止时间与时长，并将多把 API Key 合并为单条钥匙串记录。
-- [查看发布说明](docs/RELEASE-0.3.0.md)。
+- 「语音播报」重构为「本地离线播报 / 云端在线播报」双栏结构，新增 **微软 Azure 语音**，整合 **MeloTTS** 一键下载/移除，并为 **Soniox** 接通逐句增量播报与 30 字软切分。
+- 会议助手新增全端同步的 **「预设按键」**（支持自定义名称、提示词与最近句数/分钟数），覆盖 Mac 主界面（2×2 排版）、悬浮窗、Wi-Fi 网页与安卓 App。
+- **安卓 0.3.7** 新增应用内 GitHub **「检查更新」**（带 SHA-256 校验与系统安装器引导）；同时修复悬浮窗拉大边界线、开始翻译跳顶与阿里云中途切换画面辅助重连。
+- [查看发布说明](docs/RELEASE-0.3.3.md)。
 
-## 识别模型 · 0.3.0
+## 识别模型 · 0.3.3
 
 | 引擎 | 下载大小 | 安装后 | 语言 |
 | --- | --- | --- | --- |

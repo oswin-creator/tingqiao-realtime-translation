@@ -51,7 +51,18 @@ import Foundation
         }
         do { _ = try MeetingAssistantClient.answersReply(multi, limit: 2, targetCount: 15, truncated: true); preconditionFailure("partial list accepted") } catch {}
 
+        let oldSettings = try JSONDecoder().decode(AssistantSettings.self, from: Data(#"{"model":"old"}"#.utf8))
+        precondition(oldSettings.model == "old" && oldSettings.presetTitle == "预设提问" && oldSettings.presetCount == 15)
+        let minuteSettings = try JSONDecoder().decode(AssistantSettings.self, from: Data(#"{"presetScope":"minutes"}"#.utf8))
+        precondition(minuteSettings.presetCount == 10)
+        let recent = AssistantContext.recentSentences(from: timed + [future, deleted, draft], count: 3, at: click)
+        precondition(recent.count == 3 && recent.first!.original.hasPrefix("片段38 ") && recent.last!.original.hasPrefix("片段40 "))
+        precondition(AssistantContext.recentSentences(from: timed, count: 0, at: click).count == 1)
         var settings = AssistantSettings()
+        settings.presetScope = .minutes
+        precondition(settings.presetCount == 10)
+        settings.presetScope = .sentences
+        precondition(settings.presetCount == 15)
         settings.baseURL = "https://mock.example/v1"
         settings.model = "meeting-model"
         settings.effort = .low
@@ -71,6 +82,10 @@ import Foundation
         client.settings.model = "custom-ask"
         let customReply = try await client.respond(to: .custom, context: context, language: "ko-KR", question: "总结最近重点", minutes: 15)
         precondition(customReply.text.contains("重点一") && customReply.text.contains("重点二"))
+        client.settings.model = "preset-ask"
+        client.settings.presetPrompt = "列出待办"
+        let presetReply = try await client.respond(to: .preset, context: context, language: "ko-KR")
+        precondition(presetReply.text.contains("重点一"))
         client.settings.model = "stream-with-reasoning"
         let progress = ReasoningProgress()
         let streamed = try await client.respond(to: .answer, context: context, language: "ko-KR") { progress.values.append($0) }
@@ -94,8 +109,11 @@ import Foundation
         let command = BluetoothWire.assistantRequest("QA:A:\(requestID)")
         precondition(command?.action == .answer && command?.id == requestID)
         precondition(BluetoothWire.assistantRequest("QA:E:bad") == nil)
+        precondition(BluetoothWire.assistantRequest("QA:P:\(requestID)")?.action == .preset)
         let empty = PhoneSnapshot(status: "ready", running: false, captions: [], pending: 0)
         var latest = empty
+        latest.presetTitle = "我的问题"
+        precondition(BluetoothWire.update(previous: empty, latest: latest, stream: "test", message: 1)?.presetTitle == "我的问题")
         latest.assistant = AssistantReply(id: requestID, action: .answer, state: .ready, text: answer.text, reasoning: answer.reasoning)
         let patch = BluetoothWire.update(previous: empty, latest: latest, stream: "test", message: 1)
         precondition(patch?.assistant == latest.assistant && patch?.captions.isEmpty == true)
@@ -168,11 +186,15 @@ private final class AssistantMock: URLProtocol {
         let body = try! JSONSerialization.jsonObject(with: payload) as! [String: Any]
         let messages = body["messages"] as! [[String: String]]
         let instructions = messages[0]["content"]!
-        if body["model"] as? String == "custom-ask" {
+        if ["custom-ask", "preset-ask"].contains(body["model"] as? String ?? "") {
             let customObj = try! JSONSerialization.jsonObject(with: Data(messages[1]["content"]!.utf8)) as! [String: Any]
-            precondition(customObj["minutes"] as? Int == 15 && customObj["question"] as? String == "总结最近重点")
+            if body["model"] as? String == "preset-ask" {
+                precondition(customObj["question"] as? String == "列出待办" && instructions.contains("用户选定范围"))
+            } else {
+                precondition(customObj["minutes"] as? Int == 15 && customObj["question"] as? String == "总结最近重点")
+                precondition(instructions.contains("最近 15 分钟"))
+            }
             precondition((customObj["transcript"] as? [[String: Any]])?.count == 15)
-            precondition(instructions.contains("最近 15 分钟"))
         } else {
             let snapshot = try! JSONDecoder().decode(AssistantContext.Snapshot.self, from: Data(messages[1]["content"]!.utf8))
             let context = snapshot.target
@@ -196,7 +218,7 @@ private final class AssistantMock: URLProtocol {
         let payloadText: String
         switch body["model"] as? String {
         case "explain-recent": payloadText = #"{"choices":[{"finish_reason":"stop","message":{"content":"刚才讨论了数据为什么缺失。"}}]}"#
-        case "custom-ask": payloadText = #"{"choices":[{"finish_reason":"stop","message":{"content":"1. 重点一：数据对比。\n2. 重点二：结论确认。"}}]}"#
+        case "custom-ask", "preset-ask": payloadText = #"{"choices":[{"finish_reason":"stop","message":{"content":"1. 重点一：数据对比。\n2. 重点二：结论确认。"}}]}"#
         case "length-with-sentence": payloadText = #"{"choices":[{"finish_reason":"length","message":{"content":"第一句。第二句还没"}}]}"#
         case "length-without-text": payloadText = #"{"choices":[{"finish_reason":"length","message":{"content":null}}]}"#
         case "length-without-sentence": payloadText = #"{"choices":[{"finish_reason":"length","message":{"content":"[\"还没写完"}}]}"#

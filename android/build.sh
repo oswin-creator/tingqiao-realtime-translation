@@ -22,4 +22,8 @@ if [[ ! -f "$build_dir/preview.keystore" ]]; then
 fi
 JAVA_HOME="$java_dir" "$tools_dir/apksigner" sign --ks "$build_dir/preview.keystore" --ks-key-alias tingqiao-preview --ks-pass pass:android --key-pass pass:android --out "$build_dir/听桥字幕.apk" "$build_dir/aligned.apk"
 JAVA_HOME="$java_dir" "$tools_dir/apksigner" verify "$build_dir/听桥字幕.apk"
-print -r -- "$build_dir/听桥字幕.apk"
+version_name=$("$tools_dir/aapt" dump badging "$build_dir/听桥字幕.apk" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p")
+[[ "$version_name" =~ "^[0-9]+(\.[0-9]+)+$" ]] || { print -u2 "Invalid Android version name"; exit 1; }
+output="$build_dir/TingQiao-Captions-Android-$version_name.apk"
+cp "$build_dir/听桥字幕.apk" "$output"
+print -r -- "$output"

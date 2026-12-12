@@ -70,7 +70,7 @@ struct CaptionScrollObserver: NSViewRepresentable {
         private var lastLoadMoreAt: TimeInterval = 0
         private var prependAnchorHeight: CGFloat?
 
-        func configure(follow: Bool, captions: [Caption], hasMore: Bool = false, onNearTop: (() -> Void)? = nil, onFollowChanged: @escaping (Bool) -> Void) {
+        func configure(follow: Bool, captions: [Caption], forceFollow: Bool = false, hasMore: Bool = false, onNearTop: (() -> Void)? = nil, onFollowChanged: @escaping (Bool) -> Void) {
             self.onFollowChanged = onFollowChanged
             self.hasMore = hasMore
             self.onNearTop = onNearTop
@@ -86,6 +86,7 @@ struct CaptionScrollObserver: NSViewRepresentable {
                 if following { schedule() }
             }
             attach()
+            if forceFollow && following { corrections = 3; schedule() }
         }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); attachLater() }
         override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); attachLater() }

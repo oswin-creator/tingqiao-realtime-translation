@@ -812,18 +812,19 @@ actor LiveTranslateClient {
         guard config.visionEnabled != enabled else { return }
         config.visionEnabled = enabled
         if !enabled { latestImageJPEG = nil; pendingImageJPEG = nil }
-        guard !stopped, !finishing, sessionReady, let connection else { return }
+        guard !stopped, !finishing, sessionReady else { return }
         let id = activeConnectionID
-        do {
-            let payload = try LiveTranslateProtocol.encodeJSON(sessionUpdatePayload())
-            try await connection.send(.text(payload))
-        } catch { if id == activeConnectionID { scheduleReconnect(id: id) } }
+        scheduleReconnect(id: id, immediate: true, statusMessage: "正在切换画面辅助模式…")
     }
     func setAudioEnabled(_ enabled: Bool, audioEpoch: Int? = nil) async {
         config.audioEnabled = enabled
         if let reset = coordinator.setAudioEnabled(enabled, audioEpoch: audioEpoch) { onAction(reset) }
         guard !stopped, !finishing, sessionReady, let connection else { return }
         let id = activeConnectionID
+        if hasSentAudioOnConnection {
+            scheduleReconnect(id: id, immediate: true, statusMessage: "正在切换播报模式…")
+            return
+        }
         awaitingModalityConfirmation = true
         scheduleModalityConfirmationWatchdog(expectedAudio: enabled, id: id)
         do {
@@ -864,8 +865,7 @@ actor LiveTranslateClient {
     }
     private func reconnectForModalityChange(expectedAudio: Bool, id: UInt64) async {
         guard id == activeConnectionID, !stopped, !finishing else { return }
-        onAction(.status("云端未能在线更新播报模式，正在重连以应用\(expectedAudio ? "语音" : "仅文本")模式…"))
-        scheduleReconnect(id: id, immediate: true, replayUnacked: false)
+        scheduleReconnect(id: id, immediate: true, replayUnacked: false, statusMessage: "云端未能在线更新播报模式，正在重连以应用\(expectedAudio ? "语音" : "仅文本")模式…")
     }
     private func cleanupConnection(replayUnacked: Bool = true) {
         sessionReady = false; awaitingModalityConfirmation = false
@@ -890,15 +890,16 @@ actor LiveTranslateClient {
         connection?.close(code: .goingAway); connection = nil
         resetSpeechStall()
     }
-    private func scheduleReconnect(id: UInt64, immediate: Bool = false, replayUnacked: Bool = true) {
+    private func scheduleReconnect(id: UInt64, immediate: Bool = false, replayUnacked: Bool = true, statusMessage: String? = nil) {
         guard id == activeConnectionID, !stopped, !finishing, reconnectTask == nil else { return }
         cleanupConnection(replayUnacked: replayUnacked)
         // Invalidate callbacks immediately, before the backoff begins.
         activeConnectionID &+= 1
         let generation = activeConnectionID
-        reconnectAttempt += 1
+        if statusMessage == nil { reconnectAttempt += 1 }
         let delay = immediate ? 0 : Self.reconnectDelay(attempt: reconnectAttempt)
-        onError("实时翻译连接中断，\(delay) 秒后自动重连（第 \(reconnectAttempt) 次）…", true)
+        if let statusMessage { onAction(.status(statusMessage)) }
+        else { onError("实时翻译连接中断，\(delay) 秒后自动重连（第 \(reconnectAttempt) 次）…", true) }
         reconnectTask = Task { [weak self] in
             guard let self else { return }
             try? await Self.sleep(Double(delay) * self.reconnectDelayScale)
@@ -1014,6 +1015,10 @@ actor LiveTranslateClient {
                     for action in coordinator.flush() { onAction(action) }
                     finishContinuation?.resume(); finishContinuation = nil; return
                 case .error(let code, let message):
+                    if code == "invalid_value" && message.lowercased().contains("session already started") {
+                        scheduleReconnect(id: id, immediate: true, statusMessage: "正在重新连接以应用当前设置…")
+                        return
+                    }
                     if awaitingModalityConfirmation { await reconnectForModalityChange(expectedAudio: config.audioEnabled, id: id); return }
                     let fatal = Self.isFatalError(code: code)
                     onError("阿里云实时翻译（\(code)）：\(Self.redactedMessage(message))", !fatal)

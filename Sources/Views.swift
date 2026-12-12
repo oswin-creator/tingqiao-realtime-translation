@@ -411,7 +411,7 @@ struct MeetingView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            SpokenMeetingStatus(playback: model.spoken, available: model.settings.liveTranslationProvider != .soniox) {
+            SpokenMeetingStatus(playback: model.spoken, available: true) {
                 model.section = "语音播报"
             }
         }
@@ -536,9 +536,7 @@ struct MeetingView: View {
                 AudioLevelMeter(presentation: model.audioLevel, running: model.isRunning, density: layout.density)
                     .accessibilityHidden(true)
             }
-            if model.settings.liveTranslationProvider != .soniox {
-                SpokenMeetingToggle(playback: model.spoken, change: model.setSpokenEnabled)
-            }
+            SpokenMeetingToggle(playback: model.spoken, change: model.setSpokenEnabled)
             Toggle("字幕悬浮窗", isOn: Binding(get: { model.floatingVisible }, set: { model.setFloating($0) }))
                 .toggleStyle(.switch).controlSize(.mini).font(.system(size: 11))
                 .foregroundStyle(model.floatingVisible ? Palette.accent : Palette.muted)
@@ -742,16 +740,19 @@ private struct VisionAssistToggle: View {
 
 private final class VisionAssistQuickState: ObservableObject {
     @Published var showingSettings = false
+    @Published var showingUnavailableHint = false
 }
 
 private struct VisionAssistQuickControl: View {
     @ObservedObject var model: AppModel
     @StateObject private var state = VisionAssistQuickState()
+    private let unavailableHint = "仅在使用阿里云 Qwen3.8 实时翻译时可用"
 
     var body: some View {
         let available = model.settings.visionAssistAvailable
         HStack(spacing: 4) {
             VisionAssistToggle(model: model, title: "画面辅助").controlSize(.mini)
+                .accessibilityHidden(!available)
             Button { state.showingSettings.toggle() } label: {
                 Image(systemName: "slider.horizontal.3")
                     .foregroundStyle(state.showingSettings ? Palette.accent : Palette.muted)
@@ -761,6 +762,7 @@ private struct VisionAssistQuickControl: View {
             }
             .buttonStyle(InteractiveButtonStyle(cornerRadius: 9))
             .accessibilityLabel("画面辅助设置")
+            .accessibilityHidden(!available)
             .disabled(!available)
             .popover(isPresented: $state.showingSettings, arrowEdge: .top) {
                 VStack(alignment: .leading, spacing: 12) {
@@ -772,8 +774,30 @@ private struct VisionAssistQuickControl: View {
             }
         }
         .font(.system(size: 11)).fixedSize().contentShape(Rectangle())
-        .help(available ? "画面辅助设置" : "仅在使用阿里云 Qwen3.8 实时翻译时可用")
-        .onChange(of: available) { if !available { state.showingSettings = false } }
+        .overlay {
+            if !available {
+                Button { state.showingUnavailableHint = true } label: {
+                    Color.clear.contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("画面辅助")
+                .accessibilityHint(unavailableHint)
+                .popover(isPresented: $state.showingUnavailableHint, arrowEdge: .top) {
+                    Text(unavailableHint)
+                        .font(.system(size: 12)).foregroundStyle(Palette.ink)
+                        .fixedSize().padding(12)
+                        .task {
+                            try? await Task.sleep(for: .seconds(2.5))
+                            if !Task.isCancelled { state.showingUnavailableHint = false }
+                        }
+                }
+            }
+        }
+        .help(available ? "画面辅助设置" : "")
+        .onChange(of: available) {
+            if available { state.showingUnavailableHint = false }
+            else { state.showingSettings = false }
+        }
     }
 }
 

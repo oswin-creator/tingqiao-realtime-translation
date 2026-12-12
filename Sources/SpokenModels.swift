@@ -3,15 +3,20 @@ import Combine
 import AVFoundation
 
 enum SpokenEngine: String, CaseIterable, Codable, Identifiable, Sendable {
-    case kokoro, melo, meloKO, qwen, qwen17, system
-    static let allCases: [Self] = [.melo, .qwen, .qwen17, .system]
-    static let assets: [Self] = [.melo, .meloKO, .qwen, .qwen17]
+    case kokoro, melo, meloKO, qwen, qwen17, system, azure
+    static let allCases: [Self] = [.system, .melo, .qwen, .azure]
+    static let localCases: [Self] = [.system, .melo, .qwen]
+    static let cloudCases: [Self] = [.azure]
+    var isCloud: Bool { self == .azure }
+    var isLocal: Bool { !isCloud }
+    static let assets: [Self] = [.melo, .meloKO, .qwen]
     var id: Self { self }
     var isQwen: Bool { self == .qwen || self == .qwen17 }
     var isMelo: Bool { self == .melo || self == .meloKO }
     var isSystem: Bool { self == .system }
-    var components: [Self] { self == .melo ? [.melo, .meloKO] : isSystem ? [] : [self] }
-    var componentTitle: String { self == .melo ? "中文与英语" : self == .meloKO ? "韩语" : title }
+    var components: [Self] { (isSystem || isCloud) ? [] : [self] }
+    var suiteComponents: [Self] { self == .melo ? [.melo, .meloKO] : components }
+    var componentTitle: String { self == .melo ? "中英韩语音包" : self == .meloKO ? "韩语" : title }
     func model(for language: MeetingLanguage) -> Self { self == .melo && language.speechCode == "ko" ? .meloKO : self }
 
     var title: String {
@@ -22,6 +27,7 @@ enum SpokenEngine: String, CaseIterable, Codable, Identifiable, Sendable {
         case .qwen: return "Qwen3-TTS 0.6B"
         case .qwen17: return "Qwen3-TTS 1.7B"
         case .system: return "macOS 系统朗读"
+        case .azure: return "微软 Azure 语音"
         }
     }
 
@@ -33,20 +39,22 @@ enum SpokenEngine: String, CaseIterable, Codable, Identifiable, Sendable {
         case .qwen: return "4 位量化 · 普通话、英语、韩语等十种语言"
         case .qwen17: return "4 位量化 · 十种语言 · 平静自然的口译语气"
         case .system: return "系统内置音色 · 无需下载额外模型，按系统语音资源支持中英韩等语言"
+        case .azure: return "云端神经语音 · 每月 50 万字免费额度，低延迟免本机算力"
         }
     }
 
     var supportedSystem: Bool {
-        if isSystem { return true }
+        if isSystem || isCloud { return true }
         if isQwen {
             if #available(macOS 15.0, *) { return true }
         } else if #available(macOS 15.5, *) { return true }
         return false
     }
-    var minimumSystem: String { isSystem ? "macOS 14" : isQwen ? "macOS 15" : "macOS 15.5" }
+    var minimumSystem: String { (isSystem || isCloud) ? "macOS 14" : isQwen ? "macOS 15" : "macOS 15.5" }
 
     func supports(_ language: MeetingLanguage) -> Bool {
         if isSystem { return !SystemSpeechVoices.voices(for: language).isEmpty }
+        if isCloud { return true }
         if self == .meloKO { return language.speechCode == "ko" }
         if self == .melo { return ["zh", "en", "ko"].contains(language.speechCode) }
         let codes = isQwen ? ["zh", "en", "ko", "ja", "de", "fr", "ru", "pt", "es", "it"] : ["zh", "en"]
@@ -78,11 +86,20 @@ enum SpokenEngine: String, CaseIterable, Codable, Identifiable, Sendable {
                     Voice(id: "ono_anna", title: "Ono Anna · 日语女声", language: "ja")]
         case .system:
             return SystemSpeechVoices.allVoices()
+        case .azure:
+            return SpokenSettings.azureVoices
         }
     }
 
     func voices(for language: MeetingLanguage) -> [Voice] {
         if isSystem { return SystemSpeechVoices.voices(for: language) }
+        if isCloud {
+            let choices = voices.filter { $0.id.hasPrefix(language.rawValue + "-") }
+            if !choices.isEmpty { return choices }
+            let id = SpokenSettings.defaultAzureVoice(for: language)
+            let title = id.split(separator: "-").last.map { String($0.dropLast("Neural".count)) } ?? id
+            return [Voice(id: id, title: title, language: language.speechCode)]
+        }
         if self == .melo && language.speechCode == "ko" { return SpokenEngine.meloKO.voices }
         if isQwen && language.speechCode == "zh" {
             return voices.filter { $0.language == "zh" }
@@ -98,6 +115,7 @@ enum SpokenEngine: String, CaseIterable, Codable, Identifiable, Sendable {
         case .qwen: return URL(string: "https://huggingface.co/sakasegawa/Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF")!
         case .qwen17: return URL(string: "https://huggingface.co/sakasegawa/Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF")!
         case .system: return URL(string: "https://support.apple.com/guide/mac-help/mh27448/mac")!
+        case .azure: return URL(string: "https://learn.microsoft.com/azure/ai-services/speech-service/")!
         }
     }
 
@@ -118,11 +136,15 @@ enum SpokenEngine: String, CaseIterable, Codable, Identifiable, Sendable {
         case .qwen17:
             return (URL(string: "https://huggingface.co/sakasegawa/Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF/resolve/a72e6c6575d67652488cdffc1c863215a9899978/Qwen3-TTS-12Hz-1.7B-CustomVoice-Q4_K.gguf")!,
                     1_329_512_960, "d643b25ffa11e7c9687aae50d21b5a47076c4f5642c5e6b957f101a98024cc74")
-        case .system:
+        case .system, .azure:
             return (source, 0, "")
         }
     }
-    var downloadSize: String { isSystem ? "系统内置" : ByteCountFormatter.string(fromByteCount: download.bytes, countStyle: .file) }
+    var downloadSize: String {
+        if isSystem { return "系统内置" }
+        let bytes = self == .melo ? download.bytes + Self.meloKO.download.bytes : download.bytes
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
     var modelName: String { isSystem ? "" : isQwen ? "model.gguf" : self == .kokoro ? "model.int8.onnx" : "model.onnx" }
     var requiredFiles: [String] {
         switch self {
@@ -130,40 +152,50 @@ enum SpokenEngine: String, CaseIterable, Codable, Identifiable, Sendable {
         case .melo: return [modelName, "tokens.txt", "lexicon.txt", "phone.fst", "date.fst", "number.fst"]
         case .meloKO: return [modelName, "frontend.json"]
         case .qwen, .qwen17: return [modelName]
-        case .system: return []
+        case .system, .azure: return []
         }
     }
 }
 
 struct SpokenSettings: Codable, Equatable {
-    var engine: SpokenEngine = .melo
+    var engine: SpokenEngine = .system
+    private var lastLocalEngine: SpokenEngine = .system
     var voices: [SpokenEngine: String] = [:]
     var rate = 1.1
     var volume = 1.0
     var automaticRate = true
     var outputUID = ""
+    var azureRegion = "koreacentral"
+    var azureVoice = "zh-CN-XiaoxiaoNeural"
     private static let key = "TingQiao.spokenSettings"
 
     init() {}
 
-    private enum CodingKeys: String, CodingKey { case engine, voices, rate, volume, automaticRate, outputUID }
+    private enum CodingKeys: String, CodingKey {
+        case engine, lastLocalEngine, voices, rate, volume, automaticRate, outputUID, azureRegion, azureVoice
+    }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        engine = try values.decodeIfPresent(SpokenEngine.self, forKey: .engine) ?? .melo
-        if engine == .kokoro || engine == .meloKO { engine = .melo }
+        engine = try values.decodeIfPresent(SpokenEngine.self, forKey: .engine) ?? .system
+        if engine == .kokoro { engine = .system }
+        if engine == .meloKO { engine = .melo }
+        if engine == .qwen17 { engine = .qwen }
+        lastLocalEngine = try values.decodeIfPresent(SpokenEngine.self, forKey: .lastLocalEngine) ?? (engine.isCloud ? .system : engine)
+        if !SpokenEngine.localCases.contains(lastLocalEngine) { lastLocalEngine = .system }
         voices = try values.decodeIfPresent([SpokenEngine: String].self, forKey: .voices) ?? [:]
         rate = try values.decodeIfPresent(Double.self, forKey: .rate) ?? 1.1
         let gain = try values.decodeIfPresent(Double.self, forKey: .volume) ?? 1
         volume = gain.isFinite ? min(1, max(0, gain)) : 1
         automaticRate = try values.decodeIfPresent(Bool.self, forKey: .automaticRate) ?? true
         outputUID = try values.decodeIfPresent(String.self, forKey: .outputUID) ?? ""
+        azureRegion = try values.decodeIfPresent(String.self, forKey: .azureRegion) ?? "koreacentral"
+        azureVoice = try values.decodeIfPresent(String.self, forKey: .azureVoice) ?? "zh-CN-XiaoxiaoNeural"
     }
 
     static func load() -> Self {
         guard let data = UserDefaults.standard.data(forKey: key),
-              var value = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
-        if value.engine == .kokoro { value.engine = .melo }
+              let value = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
         return value
     }
 
@@ -171,7 +203,51 @@ struct SpokenSettings: Codable, Equatable {
         if let data = try? JSONEncoder().encode(self) { UserDefaults.standard.set(data, forKey: Self.key) }
     }
 
+    mutating func selectCloudMode(_ cloud: Bool) {
+        guard cloud != engine.isCloud else { return }
+        if cloud {
+            lastLocalEngine = engine
+            engine = .azure
+        } else {
+            engine = lastLocalEngine
+        }
+    }
+
+    static let azureRegions: [(id: String, title: String)] = [
+        ("koreacentral", "韩国中部"), ("eastasia", "东亚（香港）"), ("japaneast", "日本东部"),
+        ("southeastasia", "东南亚（新加坡）"), ("westus", "美国西部"), ("eastus", "美国东部")
+    ]
+    static let azureVoices: [SpokenEngine.Voice] = [
+        ("zh-CN-XiaoxiaoNeural", "晓晓 Xiaoxiao", "zh"), ("zh-CN-YunxiNeural", "云希 Yunxi", "zh"),
+        ("zh-CN-XiaoyiNeural", "晓伊 Xiaoyi", "zh"), ("zh-TW-HsiaoChenNeural", "曉臻 HsiaoChen", "zh"),
+        ("en-US-JennyNeural", "Jenny", "en"), ("en-US-GuyNeural", "Guy", "en"),
+        ("ko-KR-SunHiNeural", "SunHi", "ko"), ("ko-KR-InJoonNeural", "InJoon", "ko"),
+        ("ja-JP-NanamiNeural", "Nanami", "ja")
+    ].map { SpokenEngine.Voice(id: $0.0, title: $0.1, language: $0.2) }
+    static func defaultAzureVoice(for language: MeetingLanguage) -> String {
+        switch language {
+        case .simplifiedChinese: return "zh-CN-XiaoxiaoNeural"
+        case .traditionalChinese: return "zh-TW-HsiaoChenNeural"
+        case .english: return "en-US-JennyNeural"
+        case .korean: return "ko-KR-SunHiNeural"
+        case .japanese: return "ja-JP-NanamiNeural"
+        case .spanish: return "es-ES-ElviraNeural"
+        case .french: return "fr-FR-DeniseNeural"
+        case .german: return "de-DE-KatjaNeural"
+        case .portuguese: return "pt-BR-FranciscaNeural"
+        case .italian: return "it-IT-ElsaNeural"
+        case .russian: return "ru-RU-SvetlanaNeural"
+        case .arabic: return "ar-SA-ZariyahNeural"
+        case .hindi: return "hi-IN-SwaraNeural"
+        case .indonesian: return "id-ID-GadisNeural"
+        case .vietnamese: return "vi-VN-HoaiMyNeural"
+        case .thai: return "th-TH-PremwadeeNeural"
+        }
+    }
     func voice(for language: MeetingLanguage) -> String {
+        if engine == .azure {
+            return azureVoice.hasPrefix(language.rawValue + "-") ? azureVoice : Self.defaultAzureVoice(for: language)
+        }
         let voices = engine.voices(for: language)
         return voices.first { $0.id == self.voices[engine] }?.id
             ?? voices.first { $0.language == language.speechCode }?.id
@@ -183,6 +259,10 @@ struct SpokenSettings: Codable, Equatable {
 enum SpokenModelFiles {
     static let root = LocalModel.directory.deletingLastPathComponent().appendingPathComponent("SpeechModels", isDirectory: true)
     static func directory(_ engine: SpokenEngine, root: URL = SpokenModelFiles.root) -> URL { root.appendingPathComponent(engine.rawValue, isDirectory: true) }
+
+    static func suiteInstalled(_ engine: SpokenEngine, root: URL = SpokenModelFiles.root) -> Bool {
+        engine.suiteComponents.allSatisfy { installed($0, root: root) }
+    }
 
     static func installed(_ engine: SpokenEngine, root: URL = SpokenModelFiles.root) -> Bool {
         if engine.isSystem { return true }
@@ -239,38 +319,57 @@ enum SpokenModelFiles {
 
 @MainActor
 final class SpokenModelDownloads: ObservableObject {
-    @Published private(set) var installed = Set(SpokenEngine.assets.filter { SpokenModelFiles.installed($0) })
+    @Published private(set) var installed: Set<SpokenEngine>
     @Published private(set) var downloading: SpokenEngine?
     @Published private(set) var progress: Double?
     @Published private(set) var message = ""
     private var task: Task<Void, Never>?
+    private let root: URL
+
+    init(root: URL = SpokenModelFiles.root) {
+        self.root = root
+        installed = Set(SpokenEngine.assets.filter { $0 != .meloKO && SpokenModelFiles.suiteInstalled($0, root: root) })
+        if installed.contains(.melo) { installed.insert(.meloKO) }
+        installed.insert(.azure)
+    }
 
     func install(_ engine: SpokenEngine) {
-        guard downloading == nil, engine.supportedSystem, !installed.contains(engine) else { return }
-        let asset = engine.download
+        guard SpokenEngine.assets.contains(engine), downloading == nil, engine.supportedSystem, !installed.contains(engine) else { return }
+        let components = engine.suiteComponents.filter { !SpokenModelFiles.installed($0, root: root) }
+        guard !components.isEmpty else { installed.insert(engine); return }
+        let total = Double(components.reduce(Int64(0)) { $0 + $1.download.bytes })
         downloading = engine
         progress = 0
         message = ""
         task = Task { [self] in
             defer { downloading = nil; progress = nil; task = nil }
-            let downloader = ModelDownloader(expectedBytes: asset.bytes) { [weak self] status in
+            do {
+              var completed: Double = 0
+              for component in components {
+                try Task.checkCancellation()
+                let asset = component.download
+                let base = completed
+                let downloader = ModelDownloader(expectedBytes: asset.bytes) { [weak self] status in
                 Task { @MainActor in
                     guard let self, self.downloading == engine, self.progress != nil else { return }
-                    self.progress = status.fraction
+                    self.progress = max(self.progress ?? 0, (base + status.fraction * Double(asset.bytes)) / total)
                 }
-            }
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForResource = 3600
-            let session = URLSession(configuration: configuration, delegate: downloader, delegateQueue: nil)
-            defer { session.finishTasksAndInvalidate() }
-            do {
+                }
+                let configuration = URLSessionConfiguration.ephemeral
+                configuration.timeoutIntervalForResource = 3600
+                let session = URLSession(configuration: configuration, delegate: downloader, delegateQueue: nil)
+                defer { session.finishTasksAndInvalidate() }
                 let (temporary, response) = try await downloader.download(from: asset.url, session: session)
                 defer { try? FileManager.default.removeItem(at: temporary) }
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw BridgeError("下载服务暂时不可用。") }
-                progress = nil
-                let work = Task.detached(priority: .utility) { try SpokenModelFiles.install(temporary, engine: engine) }
+                let root = self.root
+                let work = Task.detached(priority: .utility) { try SpokenModelFiles.install(temporary, engine: component, root: root) }
                 try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                completed += Double(asset.bytes)
+                progress = completed / total
+              }
                 installed.insert(engine)
+                if engine == .melo { installed.insert(.meloKO) }
                 message = "已安装 \(engine.title)。"
             } catch is CancellationError {
                 message = "已取消下载。"
@@ -282,11 +381,22 @@ final class SpokenModelDownloads: ObservableObject {
 
     func cancel() { task?.cancel() }
 
+    func hasModelFiles(_ engine: SpokenEngine) -> Bool {
+        engine.suiteComponents.contains {
+            FileManager.default.fileExists(atPath: SpokenModelFiles.directory($0, root: root).path)
+        }
+    }
+
     func remove(_ engine: SpokenEngine) {
-        guard downloading != engine, installed.contains(engine) else { return }
+        guard downloading != engine else { return }
         do {
-            try FileManager.default.removeItem(at: SpokenModelFiles.directory(engine))
+            for component in engine.suiteComponents {
+                let folder = SpokenModelFiles.directory(component, root: root)
+                if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
+                installed.remove(component)
+            }
             installed.remove(engine)
+            if engine.isMelo { installed.remove(.melo) }
             message = "已移除 \(engine.title)。"
         } catch {
             message = "移除失败：\(error.localizedDescription)"

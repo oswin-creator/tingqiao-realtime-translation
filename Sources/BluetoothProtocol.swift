@@ -15,6 +15,7 @@ struct BluetoothUpdate: Codable {
     var removed: [UUID]
     var assistant: AssistantReply? = nil
     var hasMore: Bool? = nil
+    var presetTitle: String? = nil
 }
 
 enum BluetoothWire {
@@ -27,8 +28,8 @@ enum BluetoothWire {
         let ids = Set(latest.captions.map(\.id))
         let changed = latest.captions.filter { old[$0.id] != $0 }
         let removed = (previous?.captions ?? []).map(\.id).filter { !ids.contains($0) }
-        if let previous, changed.isEmpty, removed.isEmpty, previous.status == latest.status, previous.running == latest.running, previous.pending == latest.pending, previous.assistant == latest.assistant, previous.hasMore == latest.hasMore { return nil }
-        return BluetoothUpdate(stream: stream, message: message, kind: previous == nil ? "snapshot" : "patch", status: latest.status, running: latest.running, pending: latest.pending, captions: previous == nil ? latest.captions : changed, removed: removed, assistant: previous?.assistant == latest.assistant ? nil : latest.assistant, hasMore: latest.hasMore)
+        if let previous, changed.isEmpty, removed.isEmpty, previous.status == latest.status, previous.running == latest.running, previous.pending == latest.pending, previous.assistant == latest.assistant, previous.hasMore == latest.hasMore, previous.presetTitle == latest.presetTitle { return nil }
+        return BluetoothUpdate(stream: stream, message: message, kind: previous == nil ? "snapshot" : "patch", status: latest.status, running: latest.running, pending: latest.pending, captions: previous == nil ? latest.captions : changed, removed: removed, assistant: previous?.assistant == latest.assistant ? nil : latest.assistant, hasMore: latest.hasMore, presetTitle: latest.presetTitle)
     }
     static func moreLimit(_ command: String) -> Int? {
         guard command.hasPrefix("MORE:"), let value = Int(command.dropFirst(5)), value >= 200 else { return nil }
@@ -36,8 +37,8 @@ enum BluetoothWire {
     }
     static func assistantRequest(_ command: String) -> AssistantRequest? {
         let parts = command.split(separator: ":", omittingEmptySubsequences: false)
-        guard parts.count == 3, parts[0] == "QA", parts[1] == "A" || parts[1] == "E" else { return nil }
-        return AssistantRequest(action: parts[1] == "A" ? "answer" : "explain", id: String(parts[2]))
+        guard parts.count == 3, parts[0] == "QA", ["A", "E", "P"].contains(parts[1]) else { return nil }
+        return AssistantRequest(action: parts[1] == "A" ? "answer" : parts[1] == "E" ? "explain" : "preset", id: String(parts[2]))
     }
     static func acknowledgement(_ command: String) -> UInt32? {
         guard command.hasPrefix("ACK:") else { return nil }

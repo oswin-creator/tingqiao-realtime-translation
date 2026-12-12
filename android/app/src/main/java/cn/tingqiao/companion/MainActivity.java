@@ -21,6 +21,7 @@ import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
     private WebView web;
+    private AppUpdater updater;
     private String origin;
     private String pairing;
     private BleCaptionClient ble;
@@ -42,6 +43,7 @@ public class MainActivity extends Activity {
     private final int INK = Color.rgb(36,43,66), MUTED = Color.rgb(133,140,164), ACCENT = Color.rgb(100,94,225), BG = Color.rgb(246,247,252);
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        updater = new AppUpdater(this, state);
         getWindow().setStatusBarColor(BG); getWindow().setNavigationBarColor(BG);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         // Keep the display on while the companion is visible; release it when backgrounded.
@@ -120,7 +122,9 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this); scroll.setBackgroundColor(BG);
         LinearLayout box = column(20, 28); scroll.addView(box);
         identity(box, "听桥 · 随身字幕", "连接 Mac，查看字幕和会议问答");
-        addSpace(box,22);
+        Button update=action("检查更新"); update.setTextSize(12); update.setOnClickListener(v->updater.check());
+        LinearLayout.LayoutParams updateParams=new LinearLayout.LayoutParams(dp(90),dp(36)); updateParams.gravity=android.view.Gravity.RIGHT; updateParams.topMargin=dp(10); box.addView(update,updateParams);
+        addSpace(box,12);
         LinearLayout wifi = card(box);
         wifi.addView(text("Wi-Fi 连接", 17, INK, true));
         wifi.addView(text("手机和 Mac 连到同一个网络。", 12, MUTED, false));
@@ -288,7 +292,7 @@ public class MainActivity extends Activity {
         super.onRequestPermissionsResult(request,permissions,grants);
         if(request==41 && bleScanPage){if(ble.permitted())startBleScan();else bleStatus.setText("蓝牙扫描需要附近设备权限，可在系统设置中允许后重新扫描。");}
     }
-    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==43 && result==RESULT_OK && data!=null){String value=data.getStringExtra("pairing");if(value!=null && valid(value)){pairing=value;getPreferences(MODE_PRIVATE).edit().putString("pairing",value).apply();showCaptions(value);}return;}if(request==42 && bleScanPage){if(ble.enabled())startBleScan();else bleStatus.setText("手机蓝牙未开启。");}}
+    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(updater.onActivityResult(request))return;if(request==43 && result==RESULT_OK && data!=null){String value=data.getStringExtra("pairing");if(value!=null && valid(value)){pairing=value;getPreferences(MODE_PRIVATE).edit().putString("pairing",value).apply();showCaptions(value);}return;}if(request==42 && bleScanPage){if(ble.enabled())startBleScan();else bleStatus.setText("手机蓝牙未开启。");}}
     private void addBleDevice(BluetoothDevice device,String name){
         if(!bleScanPage || !foundAddresses.add(device.getAddress()))return;
         Button connect=action(name+" · 点击连接");connect.setBackground(rounded(Color.WHITE,12));
@@ -316,14 +320,18 @@ public class MainActivity extends Activity {
         original.setOnClickListener(v->{bleOriginal=!bleOriginal;original.setText(bleOriginal?"双语":"译文");renderBluetooth();});
         Button latest=action("最新 ↓");
         latest.setOnClickListener(v->{followBle=true;bleScroll.post(()->bleScroll.scrollTo(0,Math.max(0,bleRows.getHeight()-bleScroll.getHeight())));});
-        Button answer = action("帮我回答"), explain = action("解释刚才");
+        Button answer = action("帮我回答"), explain = action("解释刚才"), preset = action("预设提问");
         Button back = action("更换电脑");
         back.setOnClickListener(v -> showBluetooth());
         addCaptionTool(actions,original,0);addCaptionTool(actions,latest,0);
-        addCaptionTool(actions,answer,0);addCaptionTool(actions,explain,0);addCaptionTool(actions,back,0);
-        addSpace(header,4);header.addView(actions);page.addView(header,new LinearLayout.LayoutParams(-1,-2));
-        answer.setOnClickListener(v -> askBluetoothAssistant(true));
-        explain.setOnClickListener(v -> askBluetoothAssistant(false));
+        addCaptionTool(actions,back,0);
+        LinearLayout assistantActions=new LinearLayout(this);
+        addCaptionTool(assistantActions,answer,0);addCaptionTool(assistantActions,explain,0);addCaptionTool(assistantActions,preset,0);
+        addSpace(header,4);header.addView(actions);addSpace(header,4);header.addView(assistantActions);page.addView(header,new LinearLayout.LayoutParams(-1,-2));
+        answer.setOnClickListener(v -> askBluetoothAssistant("answer"));
+        explain.setOnClickListener(v -> askBluetoothAssistant("explain"));
+        preset.setOnClickListener(v -> askBluetoothAssistant("preset"));
+        blePresetButton = preset;
         bleScroll=new ScrollView(this);bleScroll.setFillViewport(true);bleScroll.setFocusableInTouchMode(true);bleScroll.setDescendantFocusability(android.view.ViewGroup.FOCUS_BEFORE_DESCENDANTS);bleRows=new LinearLayout(this);bleRows.setOrientation(1);bleRows.setPadding(dp(10),dp(5),dp(10),dp(6));bleScroll.addView(bleRows);
         bleScroll.setOnScrollChangeListener((View v,int x,int y,int oldX,int oldY)->{
             if(bleRows==null)return;
@@ -353,12 +361,13 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void askBluetoothAssistant(boolean answer) {
+    private Button blePresetButton;
+    private void askBluetoothAssistant(String action) {
         if (assistantPanel == null || assistantPanel.busy()) return;
-        assistantPanel.open(answer ? "帮我回答" : "解释刚才");
+        assistantPanel.open(action.equals("answer") ? "帮我回答" : action.equals("explain") ? "解释刚才" : blePresetButton.getText().toString());
         String id = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
         assistantRequestId = id;
-        if (!ble.askAssistant(answer, id)) {
+        if (!ble.askAssistant(action, id)) {
             assistantPanel.update("请先连接 Mac 的蓝牙字幕。", false);
             return;
         }
@@ -372,6 +381,7 @@ public class MainActivity extends Activity {
         if(!blePage)return;
         try{
             String kind=update.getString("kind");if("snapshot".equals(kind)){bleCaptions.clear();bleCaptionLimit=Math.max(200,update.getJSONArray("captions").length());}else if(!"patch".equals(kind))throw new JSONException("invalid update");
+            if(update.has("presetTitle") && blePresetButton != null){String title=update.optString("presetTitle", "").trim();blePresetButton.setText(title.isEmpty()?"预设提问":title);}
             if(update.has("hasMore"))bleHasMore=update.optBoolean("hasMore",false);
             JSONArray removed=update.optJSONArray("removed");if(removed!=null)for(int i=0;i<removed.length();i++)bleCaptions.remove(removed.getString(i));
             JSONArray captions=update.getJSONArray("captions");for(int i=0;i<captions.length();i++){JSONObject c=captions.getJSONObject(i);bleCaptions.put(c.getString("id"),c);}
@@ -439,5 +449,6 @@ public class MainActivity extends Activity {
     @Override public void onBackPressed(){ if(web!=null || blePage || bleScanPage)showPairing();else super.onBackPressed(); }
     @Override protected void onPause(){super.onPause();if(web!=null)web.onPause();}
     @Override protected void onResume(){super.onResume();if(web!=null)web.onResume();if(ble!=null && blePage)ble.resume();}
-    @Override protected void onDestroy(){if(web!=null)web.destroy();if(ble!=null)ble.destroy();super.onDestroy();}
+    @Override protected void onSaveInstanceState(Bundle state){super.onSaveInstanceState(state);updater.save(state);}
+    @Override protected void onDestroy(){updater.destroy();if(web!=null)web.destroy();if(ble!=null)ble.destroy();super.onDestroy();}
 }

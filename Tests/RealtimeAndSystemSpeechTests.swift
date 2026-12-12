@@ -168,6 +168,8 @@ struct RealtimeAndSystemSpeechTests {
         try verifySettingsMigrationAndURLs()
         try await verifySonioxConfigurationAndStop()
         verifySonioxTokenAssembly()
+        verifySonioxSoftSplit()
+        try await verifySonioxIncrementalSpeech()
         try await verifySonioxReconnect()
         try await verifySonioxHeartbeatTimeout()
         try await verifySonioxBufferLimit()
@@ -175,6 +177,7 @@ struct RealtimeAndSystemSpeechTests {
         try verifyLiveTranslate38NestedSchema()
         try verifyVisionBasics()
         try await verifyVisionReconnect()
+        try await verifyStartedSessionModeReconnect()
         try await verifyLiveTranslateModalitiesToggleAndGracefulStop()
         try await verifyAppModelLiveTranslateInitialAudioAndRestart()
         try await verifyLiveTranslateInterleavedPairing()
@@ -277,7 +280,7 @@ struct RealtimeAndSystemSpeechTests {
         check(AppModel.skipsRecognition("오늘 MBC 뉴스 김성현입니다", language: "ko-KR"), "filters Korean MBC news hallucination inside sentence")
         check(!AppModel.skipsRecognition("MBC 뉴스에서 발표했습니다.", language: "ko-KR"), "keeps normal Korean MBC news mention")
         check(!AppModel.skipsRecognition("MBC 뉴스 김성현입니다.", language: "en-US"), "noise filter scoped to Korean")
-        check(SpokenSettings().engine == .melo, "default spoken engine stays MeloTTS")
+        check(SpokenSettings().engine == .system, "default spoken engine is system")
 
         let bjDefault = try AliyunRegion.beijing.liveTranslateURL()
         check(bjDefault.absoluteString == "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-livetranslate-flash-realtime", "Beijing default LiveTranslate URL")
@@ -437,6 +440,69 @@ struct RealtimeAndSystemSpeechTests {
             if case .commit(_, _, "Last phrase", "最後一句") = $0 { return true }
             return false
         }, "Soniox flushes a confirmed tail without an endpoint")
+    }
+
+    private static func verifySonioxSoftSplit() {
+        func token(_ text: String, _ status: String) -> SonioxToken {
+            SonioxToken(text: text, isFinal: true, translationStatus: status)
+        }
+        var assembler = SonioxTurnAssembler(targetLanguage: .simplifiedChinese)
+        let first = assembler.consume([token("First sentence.", "original"), token("第一句。", "translation")])
+        guard case .draft(let id, _, _, _) = first.last else { fatalError("missing first draft") }
+        let waiting = assembler.consume([token(" Second sentence.", "original"),
+                                         token(String(repeating: "译", count: 27), "translation")])
+        check(!waiting.contains { if case .commit = $0 { return true }; return false }, "soft split waits for translated punctuation")
+        let split = assembler.consume([token("。", "translation"), token(" tail", "original"), token("尾巴", "translation")])
+        check(split.contains { if case .commit(let actual, _, "First sentence. Second sentence.", let translated) = $0 {
+            return actual == id && translated == "第一句。" + String(repeating: "译", count: 27) + "。"
+        }; return false }, "soft split commits aligned confirmed sentences")
+        check(split.contains { if case .draft(let next, _, "tail", "尾巴") = $0 { return next != id }; return false },
+              "soft split carries both tails to a new caption")
+        var decimal = SonioxTurnAssembler(targetLanguage: .english, softSplitMinChars: 1)
+        let result = decimal.consume([token("Value 3.14", "none")])
+        check(!result.contains { if case .commit = $0 { return true }; return false }, "soft split does not split decimal numbers")
+    }
+
+    @MainActor
+    private static func verifySonioxIncrementalSpeech() async throws {
+        final class Worker: SpokenSynthesizing, @unchecked Sendable {
+            let requests = SendableBox<String>()
+            func stop() {}
+            func stream(_ text: String, voice: String, language: MeetingLanguage, id: UUID?) -> AsyncThrowingStream<SpokenClip, Error> {
+                requests.append(text)
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(SpokenClip(pcm: Data(repeating: 16, count: 48000), sampleRate: 24000))
+                    continuation.finish()
+                }
+            }
+        }
+        let worker = Worker(), player = MockHeadphonePlayer()
+        var voice = SpokenSettings()
+        voice.outputUID = "test"
+        let playback = SpokenPlayback(settings: voice, makeWorker: { _, _ in worker }, makePlayer: { _, _ in player },
+            availableOutputs: { [SpokenOutput(id: 1, uid: "test", name: "test", automaticEligible: true)] },
+            installed: { _ in true }, monitorsOutputs: false)
+        var settings = AppSettings()
+        settings.liveTranslationProvider = .soniox
+        settings.targetLanguage = .simplifiedChinese
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("soniox-speech-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try SessionStore(root: root)
+        let model = AppModel(store: store, settings: settings, spoken: playback, startBackgroundWork: false)
+        model.setSpokenEnabled(true)
+        check(playback.enabled && !playback.externalAudioMode, "Soniox enables local speech")
+        let id = UUID(), date = Date(), epoch = model.currentCaptureEpoch
+        model.handleLiveTranslateAction(.draft(id: id, date: date, original: "source", translated: "第一句。"), epoch: epoch, settings: settings)
+        model.handleLiveTranslateAction(.draft(id: id, date: date, original: "source", translated: "第一句。第二句！"), epoch: epoch, settings: settings)
+        let commit = LiveTranslateAction.commit(id: id, date: date, original: "source", translated: "第一句。第二句！尾巴")
+        model.handleLiveTranslateAction(commit, epoch: epoch, settings: settings)
+        model.handleLiveTranslateAction(commit, epoch: epoch, settings: settings)
+        for _ in 0..<100 {
+            if worker.requests.values.count == 3 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        check(worker.requests.values == ["第一句。", "第二句！", "尾巴"], "Soniox queues each increment exactly once in order")
+        playback.shutdown()
     }
 
     @MainActor
@@ -600,6 +666,60 @@ struct RealtimeAndSystemSpeechTests {
         let cloneOutput = (cloneSession["audio"] as! [String: Any])["output"] as! [String: Any]
         check((cloneOutput["voice"] as? String) == "default", "3.8 voice clone sets audio.output.voice = default")
         check((cloneSession["enable_voice_clone"] as? Bool) == true, "3.8 voice clone flag set")
+    }
+
+    @MainActor
+    private static func verifyStartedSessionModeReconnect() async throws {
+        for mode in ["vision", "audio", "server-error"] {
+            let first = MockWebSocketConnection()
+            let second = MockWebSocketConnection()
+            let dialer = MockWebSocketDialer(connections: [first, second])
+            let errors = SendableBox<String>()
+            let actions = SendableBox<LiveTranslateAction>()
+            for connection in [first, second] {
+                connection.onSend = { frame, conn in
+                    guard case .text(let text) = frame, let data = text.data(using: .utf8),
+                          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          object["type"] as? String == "session.update",
+                          let session = object["session"] as? [String: Any] else { return }
+                    conn.pushText(["type": "session.updated", "session": session])
+                }
+            }
+            let config = LiveTranslateConfig(region: .beijing, workspaceID: "", targetLanguage: .english, audioEnabled: false)
+            let client = LiveTranslateClient(config: config, apiKey: "test", dialer: dialer, finishTimeoutSeconds: 0.01,
+                                             onAction: { actions.append($0) }, onError: { message, _ in errors.append(message) })
+            try await client.start()
+            first.pushText(["type": "session.created"])
+            try await Task.sleep(for: .milliseconds(40))
+            await client.sendPCM16k(Data(repeating: 42, count: 3200))
+            try await Task.sleep(for: .milliseconds(40))
+            check(first.sentFrames.contains { if case .text(let text) = $0 { return text.contains("input_audio_buffer.append") }; return false }, "first audio sent before \(mode) switch")
+            switch mode {
+            case "vision": await client.setVisionEnabled(true)
+            case "audio": await client.setAudioEnabled(true)
+            default: first.pushText(["type": "error", "error": ["code": "invalid_value", "message": "Session already started or finished"]])
+            }
+            try await Task.sleep(for: .milliseconds(40))
+            check(dialer.requests.count == 2 && first.closed, "\(mode) immediately reconnects")
+            let oldUpdates = first.sentFrames.filter { if case .text(let text) = $0 { return text.contains("session.update") }; return false }
+            check(oldUpdates.count == 1, "\(mode) does not update started connection")
+            second.pushText(["type": "session.created"])
+            try await Task.sleep(for: .milliseconds(40))
+            let sessions: [[String: Any]] = second.sentFrames.compactMap { frame in
+                guard case .text(let text) = frame, let data = text.data(using: .utf8),
+                      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      object["type"] as? String == "session.update" else { return nil }
+                return object["session"] as? [String: Any]
+            }
+            check(sessions.count == 1, "\(mode) sends one new session update")
+            if let session = sessions.first {
+                check(mode == "vision" ? session["input_modalities"] as? [String] == ["audio", "video"] : session["input_modalities"] == nil, "\(mode) reconnect input modalities")
+                check(session["output_modalities"] as? [String] == (mode == "audio" ? ["text", "audio"] : ["text"]), "\(mode) reconnect output modalities")
+            }
+            check(errors.values.isEmpty, "\(mode) reconnect has no error banner")
+            check(actions.values.contains { if case .status = $0 { return true }; return false }, "\(mode) reconnect reports status")
+            await client.stop()
+        }
     }
 
     @MainActor

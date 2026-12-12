@@ -94,6 +94,7 @@ final class SpokenPlayback: ObservableObject {
     @Published private(set) var externalAudioMode = false
     let downloads = SpokenModelDownloads()
     var diagnostics: Diagnostics?
+    var azureKey: () -> String = { "" }
 
     private var listener: SpokenOutputListener?
     private var ticker: Task<Void, Never>?
@@ -144,7 +145,7 @@ final class SpokenPlayback: ObservableObject {
     }
 
     func update(_ value: SpokenSettings) {
-        let changedVoice = settings.engine != value.engine || settings.voices != value.voices
+        let changedVoice = settings.engine != value.engine || settings.voices != value.voices || settings.azureVoice != value.azureVoice || settings.azureRegion != value.azureRegion || (value.engine == .azure && settings.rate != value.rate)
         let changedRoute = settings.outputUID != value.outputUID
         let changedPace = settings.rate != value.rate || settings.automaticRate != value.automaticRate
         settings = value
@@ -164,7 +165,7 @@ final class SpokenPlayback: ObservableObject {
         if changedRoute { issue = nil; automaticOutputUID = nil }
         if changedPace {
             rate = settings.rate
-            player?.setSpeed(rate)
+            player?.setSpeed(playbackSpeed)
         }
         refreshOutputs()
     }
@@ -178,7 +179,7 @@ final class SpokenPlayback: ObservableObject {
             status = settings.engine.isSystem ? "系统缺少\(language.title)朗读音色，请在系统设置中下载。" : "当前播报模型不支持\(language.title)。"
             return
         }
-        guard installed(settings.engine.model(for: language)) else { status = "请先下载此语言的语音包。"; return }
+        guard settings.engine.isCloud || installed(settings.engine.model(for: language)) else { status = "请先下载此语言的语音包。"; return }
         clear()
         previewing = true
         let text: String
@@ -200,13 +201,22 @@ final class SpokenPlayback: ObservableObject {
         "it": "Oggi stimiamo l’effetto di questa politica.",
         "es": "Hoy estimaremos el efecto de esta política.",
         "pt": "Hoje vamos estimar o efeito dessa política.",
-        "ru": "Сегодня мы оценим эффект этой политики."
+        "ru": "Сегодня мы оценим эффект этой политики.",
+        "ar": "سنقدّر اليوم أثر هذه السياسة.",
+        "hi": "आज हम इस नीति के प्रभाव का अनुमान लगाएंगे।",
+        "id": "Hari ini kita akan memperkirakan dampak kebijakan ini.",
+        "vi": "Hôm nay chúng ta sẽ ước tính tác động của chính sách này.",
+        "th": "วันนี้เราจะประเมินผลของนโยบายนี้"
     ]
 
     func offer(id: UUID, text: String, language: MeetingLanguage) {
+        enqueueIncremental(captionID: id, text: text, offsetInCaption: 0, language: language)
+    }
+
+    func enqueueIncremental(captionID: UUID, text: String, offsetInCaption: Int, language: MeetingLanguage) {
         guard !externalAudioMode, enabled, !previewing, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard settings.engine.supports(language) else { status = "当前播报模型不支持\(language.title)。"; return }
-        lines.append(SpokenLine(id: id, text: text, language: language, availableAt: Date()))
+        lines.append(SpokenLine(id: captionID, text: text, language: language, availableAt: Date(), textOffset: offsetInCaption))
         drive()
     }
 
@@ -449,7 +459,7 @@ final class SpokenPlayback: ObservableObject {
 
         if playing == nil && prepared == nil && synthesis == nil {
             guard settings.engine.supportedSystem else { setStatus("此模型需要 \(settings.engine.minimumSystem)"); return }
-            if let next = lines.first, !installed(settings.engine.model(for: next.language)) {
+            if let next = lines.first, !settings.engine.isCloud && !installed(settings.engine.model(for: next.language)) {
                 setStatus("请先下载\(next.language.title)语音包"); return
             }
         }
@@ -462,7 +472,7 @@ final class SpokenPlayback: ObservableObject {
             if !playAudio(prepared, on: route) { return }
         }
         if prepared == nil, synthesis == nil, let next = lines.first {
-            guard settings.engine.supportedSystem && installed(settings.engine.model(for: next.language)) else { return }
+            guard settings.engine.supportedSystem && (settings.engine.isCloud || installed(settings.engine.model(for: next.language))) else { return }
             guard settings.engine.supports(next.language) else {
                 let message = "当前播报模型不支持\(next.language.title)。"
                 issue = .synthesis(message)
@@ -481,6 +491,8 @@ final class SpokenPlayback: ObservableObject {
         }
     }
 
+    private var playbackSpeed: Double { settings.engine.isCloud ? rate / max(0.5, settings.rate) : rate }
+
     private func choosePace(_ utterance: SpokenUtterance) {
         guard !utterance.paceChosen else { return }
         utterance.paceChosen = true
@@ -493,7 +505,7 @@ final class SpokenPlayback: ObservableObject {
                                     waiting: pressure, previous: rate, elapsed: 1)
         if speed != rate {
             rate = speed
-            player?.setSpeed(speed)
+            player?.setSpeed(playbackSpeed)
             diagnostics?.record(.spokenRate, id: utterance.line.id, value: Int(speed * 1000))
         }
     }
@@ -521,9 +533,9 @@ final class SpokenPlayback: ObservableObject {
             }
             guard let player else { throw BridgeError("无法打开耳机输出。") }
             player.setVolume(settings.volume)
-            if starting { try player.play(clip, speed: rate, completion: completion) }
+            if starting { try player.play(clip, speed: playbackSpeed, completion: completion) }
             else {
-                player.setSpeed(rate)
+                player.setSpeed(playbackSpeed)
                 try player.enqueue(clip, completion: completion)
             }
             if starting { diagnostics?.record(.spokenPlay, id: utterance.line.id, value: Int(rate * 1000)) }
@@ -545,7 +557,9 @@ final class SpokenPlayback: ObservableObject {
         workID = ticket
         let engine = settings.engine.model(for: line.language)
         if workerEngine != engine { worker?.stop(); worker = nil }
-        let activeWorker = worker ?? makeWorker(engine, diagnostics)
+        let activeWorker: any SpokenSynthesizing = engine.isCloud
+            ? AzureSpokenSynthesis(key: azureKey(), region: settings.azureRegion, rate: settings.rate)
+            : (worker ?? makeWorker(engine, diagnostics))
         worker = activeWorker
         workerEngine = engine
         let voice = settings.voice(for: line.language)

@@ -101,6 +101,7 @@ struct SonioxTurnAssembler: Sendable {
     }
 
     let targetLanguage: MeetingLanguage
+    var softSplitMinChars: Int = 30
     private var turn: Turn?
     private var followingSameLanguage: Turn?
     private var previousTranslatedTurn: Turn?
@@ -196,6 +197,7 @@ struct SonioxTurnAssembler: Sendable {
         if let turn, canCommit(turn), !turn.ambiguous || translationEnded {
             if let commit = commitTurn() { actions.append(commit) }
         }
+        if let split = softSplit() { actions.append(split) }
         if turn == nil && !originalTail.isEmpty { turn = Turn(date: now) }
         if var preview = turn {
             if let followingSameLanguage {
@@ -238,6 +240,45 @@ struct SonioxTurnAssembler: Sendable {
 
     private func canCommit(_ turn: Turn) -> Bool {
         turn.sourceEnded && !turn.original.isEmpty && !turn.translated.isEmpty && translationTail.isEmpty
+    }
+
+    private func sentenceEnds(_ text: String) -> [String.Index] {
+        var ends: [String.Index] = []
+        for index in text.indices {
+            let next = text.index(after: index)
+            let character = text[index]
+            if "。！？!?".contains(character) ||
+                (character == "." && (next == text.endIndex || text[next].isWhitespace)) {
+                ends.append(next)
+            }
+        }
+        return ends
+    }
+
+    private mutating func softSplit() -> LiveTranslateAction? {
+        guard let current = turn, !current.ambiguous, !current.sourceEnded,
+              followingSameLanguage == nil else { return nil }
+        let originalEnds = sentenceEnds(current.original)
+        let translatedEnds = sentenceEnds(current.translated)
+        let measured = current.needsTranslation ? current.translated : current.original
+        let ends = current.needsTranslation ? translatedEnds : originalEnds
+        guard measured.count > softSplitMinChars,
+              let ordinal = ends.indices.last(where: { measured[..<ends[$0]].count > softSplitMinChars }),
+              ordinal < originalEnds.count,
+              (!current.needsTranslation || originalEnds.count == translatedEnds.count) else { return nil }
+        let sourceEnd = originalEnds[ordinal]
+        let translationEnd = current.needsTranslation ? translatedEnds[ordinal] : current.translated.startIndex
+        var completed = current
+        completed.original = String(current.original[..<sourceEnd])
+        completed.translated = String(current.translated[..<translationEnd])
+        var remainder = Turn(date: current.date)
+        remainder.original = String(current.original[sourceEnd...])
+        remainder.translated = String(current.translated[translationEnd...])
+        remainder.needsTranslation = current.needsTranslation
+        turn = remainder
+        draft = nil
+        previousTranslatedTurn = nil
+        return action(for: completed, isDraft: false)
     }
 
     private mutating func commitTurn() -> LiveTranslateAction? {

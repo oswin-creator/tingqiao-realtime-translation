@@ -3,12 +3,16 @@ import SwiftUI
 
 final class DeferredResizeContainer<Content: View>: NSView {
     let hostingView: NSHostingView<Content>
+    private let background: NSColor
+    private let showResizeOutline: Bool
     private let clampToScreen: Bool
     private var didClampToScreen = false
     private var resizing = false
     override var isFlipped: Bool { true }
 
-    init(rootView: Content, background: NSColor = .clear, clampToScreen: Bool = false) {
+    init(rootView: Content, background: NSColor = .clear, clampToScreen: Bool = false, showResizeOutline: Bool = false) {
+        self.background = background
+        self.showResizeOutline = showResizeOutline
         hostingView = NSHostingView(rootView: rootView)
         self.clampToScreen = clampToScreen
         super.init(frame: .zero)
@@ -49,11 +53,23 @@ final class DeferredResizeContainer<Content: View>: NSView {
     }
     override func viewWillStartLiveResize() {
         resizing = true
+        if showResizeOutline {
+            layer?.cornerRadius = 12
+            layer?.borderWidth = 1.5
+            layer?.borderColor = NSColor(calibratedRed: 0.39, green: 0.37, blue: 0.88, alpha: 0.55).cgColor
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        }
         super.viewWillStartLiveResize()
     }
     override func viewDidEndLiveResize() {
         super.viewDidEndLiveResize()
         resizing = false
+        if showResizeOutline {
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+            layer?.backgroundColor = background.cgColor
+            layer?.cornerRadius = 0
+        }
         resizeContent()
     }
     private func resizeContent() {

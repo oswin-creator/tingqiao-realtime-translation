@@ -208,9 +208,10 @@ public final class BleCaptionClient {
         checkWrite=null;checkResult=null;
         if(callback!=null)callback.accept(ok);
     }
-    public boolean askAssistant(boolean answer, String id){
+    public boolean askAssistant(String action, String id){
         if(!authenticated || gatt==null || control==null || !id.matches("[0-9a-f]{12}") || writes.size()>30)return false;
-        enqueue("QA:"+(answer?"A:":"E:")+id);
+        if (!action.equals("answer") && !action.equals("explain") && !action.equals("preset")) return false;
+        enqueue("QA:"+(action.equals("answer")?"A:":action.equals("explain")?"E:":"P:")+id);
         return true;
     }
     public boolean requestMore(int limit){

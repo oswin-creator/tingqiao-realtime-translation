@@ -7,15 +7,92 @@ struct SpokenPlaybackTests {
         let playback = SpokenPlayback()
         playback.offer(id: UUID(), text: "这句不应播报", language: .simplifiedChinese)
         precondition(!playback.enabled && playback.reading.id == nil && playback.status.isEmpty)
-        precondition(!SpokenEngine.allCases.contains(.kokoro) && SpokenSettings().engine == .melo)
+        precondition(SpokenEngine.allCases == [.system, .melo, .qwen, .azure] && SpokenSettings().engine == .system)
         precondition(SpokenEngine.meloKO.supports(.korean) && !SpokenEngine.meloKO.supports(.english))
         precondition(SpokenSettings().rate == 1.1)
         let oldSettings = Data(#"{"engine":"meloKO","voices":[],"rate":1.25,"automaticRate":false,"outputUID":"saved-earphones"}"#.utf8)
         let migrated = try JSONDecoder().decode(SpokenSettings.self, from: oldSettings)
         precondition(migrated.engine == .melo && migrated.rate == 1.25 && migrated.volume == 1
                      && !migrated.automaticRate && migrated.outputUID == "saved-earphones")
-        precondition(!SpokenEngine.allCases.contains(.meloKO) && SpokenEngine.melo.components == [.melo, .meloKO])
+        precondition(!SpokenEngine.allCases.contains(.meloKO) && SpokenEngine.melo.suiteComponents == [.melo, .meloKO])
         precondition(SpokenEngine.melo.model(for: .korean) == .meloKO && SpokenEngine.melo.model(for: .english) == .melo)
+
+        for (legacy, expected) in [("kokoro", SpokenEngine.system), ("melo", SpokenEngine.melo), ("meloKO", .melo), ("qwen17", .qwen)] {
+            let decoded = try JSONDecoder().decode(SpokenSettings.self, from: Data("{\"engine\":\"\(legacy)\"}".utf8))
+            precondition(decoded.engine == expected && decoded.azureRegion == "koreacentral")
+        }
+        var modes = migrated
+        modes.selectCloudMode(true)
+        precondition(modes.engine == .azure)
+        modes = try JSONDecoder().decode(SpokenSettings.self, from: JSONEncoder().encode(modes))
+        modes.selectCloudMode(false)
+        precondition(modes == migrated)
+        var cloud = try JSONDecoder().decode(SpokenSettings.self, from: Data(#"{"engine":"azure"}"#.utf8))
+        for language in MeetingLanguage.allCases {
+            let voices = SpokenEngine.azure.voices(for: language)
+            precondition(voices.allSatisfy { $0.id.hasPrefix(language.rawValue + "-") })
+            precondition(voices.contains { $0.id == cloud.voice(for: language) })
+        }
+        cloud.selectCloudMode(false)
+        precondition(cloud.engine == .system)
+        var legacyCloud = try JSONDecoder().decode(SpokenSettings.self, from: Data(#"{"engine":"azure","lastLocalEngine":"kokoro"}"#.utf8))
+        legacyCloud.selectCloudMode(false)
+        precondition(legacyCloud.engine == .system)
+        let suiteRoot = FileManager.default.temporaryDirectory.appendingPathComponent("melo-suite-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: suiteRoot) }
+        for component in [SpokenEngine.melo, .meloKO] {
+            let folder = SpokenModelFiles.directory(component, root: suiteRoot)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for file in component.requiredFiles {
+                let path = folder.appendingPathComponent(file)
+                try Data([1]).write(to: path)
+                if component == .meloKO && file == component.modelName {
+                    let handle = try FileHandle(forWritingTo: path)
+                    try handle.truncate(atOffset: UInt64(component.download.bytes))
+                    try handle.close()
+                }
+            }
+            try component.download.sha.write(to: folder.appendingPathComponent(".verified"), atomically: true, encoding: .utf8)
+            if component == .melo {
+                let partial = SpokenModelDownloads(root: suiteRoot)
+                precondition(!partial.installed.contains(.melo) && partial.hasModelFiles(.melo))
+            }
+        }
+        let downloads = SpokenModelDownloads(root: suiteRoot)
+        precondition(downloads.installed.contains(.melo) && downloads.installed.contains(.meloKO))
+        downloads.remove(.melo)
+        precondition(!downloads.installed.contains(.melo) && !downloads.installed.contains(.meloKO))
+        precondition(!downloads.hasModelFiles(.melo))
+        precondition(!FileManager.default.fileExists(atPath: SpokenModelFiles.directory(.melo, root: suiteRoot).path))
+        precondition(!FileManager.default.fileExists(atPath: SpokenModelFiles.directory(.meloKO, root: suiteRoot).path))
+        let request = try AzureSpokenSynthesis.request(text: "&<>\"'", voice: "zh-CN-XiaoxiaoNeural", language: .simplifiedChinese, rate: 1.2, region: " KoreaCentral ", key: "test-key")
+        precondition(request.url?.absoluteString == "https://koreacentral.tts.speech.microsoft.com/cognitiveservices/v1")
+        precondition(request.value(forHTTPHeaderField: "Ocp-Apim-Subscription-Key") == "test-key")
+        precondition(request.value(forHTTPHeaderField: "X-Microsoft-OutputFormat") == "riff-24khz-16bit-mono-pcm")
+        let ssml = String(data: request.httpBody!, encoding: .utf8)!
+        precondition(ssml.contains("&amp;&lt;&gt;&quot;&apos;") && ssml.contains("rate='+20%'"))
+        let minus = try AzureSpokenSynthesis.request(text: "x", voice: "v", language: .english, rate: 0.85, region: "eastus", key: "k")
+        precondition(String(data: minus.httpBody!, encoding: .utf8)!.contains("rate='-15%'"))
+        precondition((try? AzureSpokenSynthesis.request(text: "x", voice: "v", language: .english, rate: 1, region: "eastus.evil.com", key: "k")) == nil)
+        let wav = Data([82,73,70,70,40,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,192,93,0,0,128,187,0,0,2,0,16,0,100,97,116,97,4,0,0,0,1,0,255,255])
+        let audio = try AzureSpokenSynthesis.decodeWAV(wav)
+        precondition(audio.sampleRate == 24000 && audio.pcm == Data([1,0,255,255]))
+        precondition((try? AzureSpokenSynthesis.decodeWAV(Data(wav.dropLast()))) == nil)
+        precondition(request.httpMethod == "POST" && request.value(forHTTPHeaderField: "Content-Type") == "application/ssml+xml")
+        precondition(request.value(forHTTPHeaderField: "User-Agent") == "TingQiao")
+        for status in [200, 401, 403, 429] {
+            let synth = AzureSpokenSynthesis(key: "key", region: "eastus", rate: 1) { request in
+                (wav, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+            }
+            do {
+                var clips: [SpokenClip] = []
+                for try await clip in synth.stream("测试", voice: "zh-CN-XiaoxiaoNeural", language: .simplifiedChinese, id: nil) { clips.append(clip) }
+                precondition(status == 200 && clips.first?.pcm == audio.pcm)
+            } catch {
+                precondition(status != 200)
+                precondition(error.localizedDescription.contains(status == 429 ? "额度" : "密钥"))
+            }
+        }
 
         let normal = SpokenPace.rate(base: 1, automatic: true, waiting: 0, previous: 1)
         let catchUp = SpokenPace.rate(base: 1, automatic: true, waiting: 6, previous: 1)
@@ -155,7 +232,7 @@ struct SpokenPlaybackTests {
 
     private static func verifyCalmRequests() async throws {
         let text = "为什么要检验平行趋势？"
-        for engine in [SpokenEngine.qwen, .qwen17] {
+        for engine in [SpokenEngine.qwen] {
             for language in [MeetingLanguage.simplifiedChinese, .traditionalChinese, .english, .korean] {
                 var settings = SpokenSettings()
                 settings.engine = engine
@@ -350,6 +427,7 @@ struct SpokenPlaybackTests {
         let player = Player()
         var engines: [SpokenEngine] = []
         var settings = SpokenSettings()
+        settings.engine = .melo
         settings.outputUID = "test"
         settings.volume = 0.4
         let playback = SpokenPlayback(settings: settings, makeWorker: { engine, _ in engines.append(engine); return Worker() },

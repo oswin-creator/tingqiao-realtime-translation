@@ -31,6 +31,7 @@ struct AssistantButtons: View {
                     actionButton(action, fullWidth: false)
                 }
                 customButton(fullWidth: false)
+                presetButton(fullWidth: false)
             }
         } else {
             VStack(spacing: 6) {
@@ -39,7 +40,10 @@ struct AssistantButtons: View {
                         actionButton(action, fullWidth: true)
                     }
                 }
-                customButton(fullWidth: true)
+                HStack(spacing: 6) {
+                    customButton(fullWidth: true)
+                    presetButton(fullWidth: true)
+                }
             }
         }
     }
@@ -61,16 +65,28 @@ struct AssistantButtons: View {
             }
     }
 
+    private var presetTitle: String {
+        let title = model.assistantSettings.presetTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? "预设提问" : title
+    }
+
+    private func presetButton(fullWidth: Bool) -> some View {
+        Button { model.askPresetAssistant() } label: {
+            actionLabel(.preset, fullWidth: fullWidth)
+        }.buttonStyle(InteractiveButtonStyle(cornerRadius: 9)).disabled(model.assistantBusy)
+            .help(presetTitle)
+    }
+
     private func actionLabel(_ action: AssistantAction, fullWidth: Bool) -> some View {
         let emphasized = action == .answer || (action == .custom && customState.showing)
-        let title = action == .answer ? "回答问题" : action.title
+        let title = action == .preset ? presetTitle : action.title
         return HStack(spacing: 5) {
-            Image(systemName: action.icon).font(.system(size: 11)).accessibilityHidden(true)
-            Text(title)
+            Image(systemName: action.icon).font(.system(size: 11)).frame(width: 13).accessibilityHidden(true)
+            Text(title).lineLimit(1).truncationMode(.tail)
         }
             .font(.system(size: compact ? 11 : 12, weight: .medium))
-            .lineLimit(1).fixedSize(horizontal: !fullWidth, vertical: true)
-            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .fixedSize(horizontal: compact && action != .preset, vertical: true)
+            .frame(minWidth: fullWidth ? 0 : nil, maxWidth: fullWidth ? .infinity : nil)
             .padding(.horizontal, 7).padding(.vertical, compact ? 5 : 7)
             .foregroundStyle(emphasized ? Palette.accent : Palette.muted)
             .background((emphasized ? Palette.accent.opacity(0.10) : Palette.canvas).opacity(surfaceOpacity),
@@ -224,6 +240,7 @@ private final class AssistantSettingsForm: ObservableObject {
 struct AssistantSettingsView: View {
     @ObservedObject var model: AppModel
     @StateObject private var form = AssistantSettingsForm()
+    private var presetCountRange: ClosedRange<Int> { form.draft.presetScope == .sentences ? 1...100 : 1...180 }
 
     var body: some View {
         ScrollView(showsIndicators: false) {
@@ -271,17 +288,49 @@ struct AssistantSettingsView: View {
                         }
                     }.textFieldStyle(.roundedBorder)
                     Toggle("使用 max_completion_tokens 参数", isOn: $form.draft.modernTokenLimit)
-                    Text("「帮我回答」用提问语言作答，并附目标语言译文，两部分各按所选句数回复。「解释刚才」整段按所选句数回复。思考内容单独折叠。")
-                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                    Divider()
+                    presetSettings
                     HStack {
                         Button("保存问答设置", action: save).buttonStyle(.borderedProminent).tint(Palette.accent).disabled(form.saving)
                         if !form.feedback.isEmpty { Text(form.feedback).font(.system(size: 12)).foregroundStyle(Palette.muted) }
                     }
                 }.foregroundStyle(Palette.ink)
             }.padding(26)
-        }.onAppear { form.draft = model.assistantSettings; checkSavedKey() }
+        }.onAppear {
+            form.draft = model.assistantSettings
+            form.draft.presetCount = min(presetCountRange.upperBound, max(presetCountRange.lowerBound, form.draft.presetCount))
+            checkSavedKey()
+        }
             .onChange(of: form.draft.baseURL) { checkSavedKey() }
             .onDisappear { form.keyLookup?.cancel() }
+    }
+
+    private var presetSettings: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("预设按键", systemImage: AssistantAction.preset.icon).font(.system(size: 17, weight: .semibold))
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
+                GridRow {
+                    Text("按钮名称")
+                    TextField("预设提问", text: $form.draft.presetTitle).accessibilityLabel("按钮名称")
+                }
+                GridRow {
+                    Text("参考范围")
+                    HStack(spacing: 12) {
+                        Picker("参考范围", selection: $form.draft.presetScope) {
+                            Text("按最近句数").tag(AssistantPresetScope.sentences)
+                            Text("按最近时间").tag(AssistantPresetScope.minutes)
+                        }.labelsHidden().pickerStyle(.menu).fixedSize()
+                        let unit = form.draft.presetScope == .sentences ? "句" : "分钟"
+                        Stepper("\(form.draft.presetCount) \(unit)", value: $form.draft.presetCount, in: presetCountRange)
+                            .fixedSize()
+                    }
+                }
+                GridRow {
+                    Text("预设提示词")
+                    TextField("例如：总结刚才的重点", text: $form.draft.presetPrompt).accessibilityLabel("预设提示词")
+                }
+            }.textFieldStyle(.roundedBorder)
+        }
     }
 
     private func checkSavedKey() {

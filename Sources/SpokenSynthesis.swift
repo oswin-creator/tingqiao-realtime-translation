@@ -541,3 +541,108 @@ final class SpokenSynthesis: SpokenSynthesizing, @unchecked Sendable {
         }
     }
 }
+
+final class AzureSpokenSynthesis: SpokenSynthesizing, @unchecked Sendable {
+    typealias Executor = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    private let key: String
+    private let region: String
+    private let rate: Double
+    private let execute: Executor
+
+    init(key: String, region: String, rate: Double, execute: @escaping Executor = { try await URLSession.shared.data(for: $0) }) {
+        self.key = key; self.region = region; self.rate = rate; self.execute = execute
+    }
+
+    func stop() {}
+
+    func stream(_ text: String, voice: String, language: MeetingLanguage, id: UUID?) -> AsyncThrowingStream<SpokenClip, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let request = try Self.request(text: text, voice: voice, language: language, rate: rate, region: region, key: key)
+                    let (data, response) = try await execute(request)
+                    try Task.checkCancellation()
+                    guard let http = response as? HTTPURLResponse else { throw BridgeError("Azure 语音服务返回了无效响应。") }
+                    switch http.statusCode {
+                    case 200: break
+                    case 401, 403: throw BridgeError("Azure 语音认证失败，请检查密钥与地域是否匹配。")
+                    case 429: throw BridgeError("Azure 语音额度已用尽或请求过于频繁，请稍后重试。")
+                    default: throw BridgeError("Azure 语音合成失败（HTTP \(http.statusCode)）。")
+                    }
+                    var clip = try Self.decodeWAV(data)
+                    clip.textRange = NSRange(location: 0, length: text.utf16.count)
+                    continuation.yield(clip)
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    static func request(text: String, voice: String, language: MeetingLanguage, rate: Double, region: String, key: String) throws -> URLRequest {
+        let region = region.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !region.isEmpty, region.count <= 63,
+              region.unicodeScalars.allSatisfy({ (97...122).contains($0.value) || (48...57).contains($0.value) || $0.value == 45 }),
+              region.first != "-", region.last != "-",
+              let url = URL(string: "https://\(region).tts.speech.microsoft.com/cognitiveservices/v1") else {
+            throw BridgeError("Azure 语音地域无效，请检查地域名称。")
+        }
+        let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !key.contains("\n"), !key.contains("\r") else { throw BridgeError("请先填写有效的 Azure 语音密钥。") }
+        func escape(_ value: String) -> String {
+            var result = ""
+            for c in value.unicodeScalars {
+                switch c.value {
+                case 38: result += "&amp;"
+                case 60: result += "&lt;"
+                case 62: result += "&gt;"
+                case 34: result += "&quot;"
+                case 39: result += "&apos;"
+                case 9, 10, 13, 0x20...0xD7FF, 0xE000...0xFFFD, 0x10000...0x10FFFF: result.unicodeScalars.append(c)
+                default: break
+                }
+            }
+            return result
+        }
+        let speed = rate.isFinite ? min(2, max(0.5, rate)) : 1
+        let percent = Int(((speed - 1) * 100).rounded())
+        let signed = percent >= 0 ? "+\(percent)" : "\(percent)"
+        let ssml = "<speak version='1.0' xml:lang='\(escape(language.rawValue))'><voice name='\(escape(voice))'><prosody rate='\(signed)%'>\(escape(text))</prosody></voice></speak>"
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(key, forHTTPHeaderField: "Ocp-Apim-Subscription-Key")
+        request.setValue("application/ssml+xml", forHTTPHeaderField: "Content-Type")
+        request.setValue("riff-24khz-16bit-mono-pcm", forHTTPHeaderField: "X-Microsoft-OutputFormat")
+        request.setValue("TingQiao", forHTTPHeaderField: "User-Agent")
+        request.httpBody = Data(ssml.utf8)
+        return request
+    }
+
+    static func decodeWAV(_ data: Data) throws -> SpokenClip {
+        let bytes = [UInt8](data)
+        func u16(_ p: Int) -> Int { Int(bytes[p]) | Int(bytes[p + 1]) << 8 }
+        func u32(_ p: Int) -> Int { u16(p) | u16(p + 2) << 16 }
+        guard bytes.count >= 12, Array(bytes[0..<4]) == Array("RIFF".utf8), Array(bytes[8..<12]) == Array("WAVE".utf8),
+              u32(4) >= 4, u32(4) + 8 <= bytes.count else { throw SpokenSynthesisFailure.invalidAudio }
+        let end = u32(4) + 8
+        var position = 12
+        var formatOK = false
+        var samples: Data?
+        while position + 8 <= end {
+            let name = Array(bytes[position..<(position + 4)])
+            let size = u32(position + 4)
+            let start = position + 8
+            guard size <= end - start else { throw SpokenSynthesisFailure.invalidAudio }
+            if name == Array("fmt ".utf8) {
+                guard size >= 16 else { throw SpokenSynthesisFailure.invalidAudio }
+                formatOK = u16(start) == 1 && u16(start + 2) == 1 && u32(start + 4) == 24000 && u16(start + 12) == 2 && u16(start + 14) == 16
+            } else if name == Array("data".utf8) {
+                samples = Data(bytes[start..<(start + size)])
+            }
+            position = start + size + size % 2
+            guard position <= end else { throw SpokenSynthesisFailure.invalidAudio }
+        }
+        guard formatOK, let samples, !samples.isEmpty, samples.count.isMultiple(of: 2), position == end else { throw SpokenSynthesisFailure.invalidAudio }
+        return SpokenClip(pcm: samples, sampleRate: 24000)
+    }
+}

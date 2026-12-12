@@ -11,6 +11,7 @@ struct PhoneSnapshot: Codable {
     var assistant: AssistantReply? = nil
     var totalCount: Int? = nil
     var hasMore: Bool? = nil
+    var presetTitle: String? = nil
 }
 
 final class PhoneServer {

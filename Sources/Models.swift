@@ -389,12 +389,13 @@ enum TranslationHistory {
 enum JobStage: String, Codable { case recognize, translate, done, blocked }
 
 enum AssistantAction: String, Codable, CaseIterable {
-    case answer, explain, custom
+    case answer, explain, custom, preset
     var title: String {
         switch self {
         case .answer: return "帮我回答"
         case .explain: return "解释刚才"
         case .custom: return "自由提问"
+        case .preset: return "预设提问"
         }
     }
     var icon: String {
@@ -402,6 +403,7 @@ enum AssistantAction: String, Codable, CaseIterable {
         case .answer: return "bubble.left.and.bubble.right"
         case .explain: return "sparkle.magnifyingglass"
         case .custom: return "text.bubble"
+        case .preset: return "bookmark"
         }
     }
 }
@@ -570,7 +572,8 @@ enum SecretStore {
         "aliyun-singapore",
         "pretranslate-custom-api",
         "assistant-api",
-        "soniox-api"
+        "soniox-api",
+        "azure-speech-api"
     ]
     private static let lock = NSLock()
     private static var bundleLoaded = false
