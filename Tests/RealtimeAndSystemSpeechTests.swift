@@ -181,6 +181,8 @@ struct RealtimeAndSystemSpeechTests {
         try await verifyLiveTranslateModalitiesToggleAndGracefulStop()
         try await verifyAppModelLiveTranslateInitialAudioAndRestart()
         try await verifyLiveTranslateInterleavedPairing()
+        verifyLiveTranslateSoftSplit()
+        try await verifyLiveTranslateSoftSplitTransport()
         try await verifyLiveTranslateModalityReconnectFallback()
         try await verifyLiveTranslateRecovery()
         try await verifyLiveTranslateStallAndReplay()
@@ -1026,6 +1028,77 @@ struct RealtimeAndSystemSpeechTests {
         await client3.stop()
         model.attachLiveTranslateForTesting(nil)
         await model.shutdown()
+    }
+
+    private static func verifyLiveTranslateSoftSplit() {
+        let t = Date(timeIntervalSince1970: 1000)
+        var c = LiveTranslateTurnCoordinator(audioEnabled: true, confirmedAudioEnabled: true, initialAudioEpoch: 7)
+        _ = c.handle(.conversationItemCreated(itemID: "a", role: "assistant", previousItemID: "u"), now: t)
+        _ = c.handle(.responseCreated(responseID: "r"), now: t)
+        _ = c.handle(.inputTranscriptionDelta(itemID: "u", delta: "First source."), now: t)
+        let early = c.handle(.responseTextDelta(responseID: "r", itemID: "a", delta: "First. Second."), now: t.addingTimeInterval(29))
+        guard case let .draft(firstID, firstDate, _, _) = early.first else { fatalError("FAIL: expected early draft") }
+        check(firstDate == t, "first segment retains its start time")
+        let decimal = c.handle(.responseTextDelta(responseID: "r", itemID: "a", delta: " Value 3.14"), now: t.addingTimeInterval(30))
+        guard case let .draft(decimalID, _, _, _) = decimal.first else { fatalError("FAIL: decimal must not split") }
+        check(decimalID == firstID, "multiple early sentences and decimal remain on the first card")
+        let split = c.handle(.responseTextDelta(responseID: "r", itemID: "a", delta: "!"), now: t.addingTimeInterval(31))
+        check(split == [.commit(id: firstID, date: t, original: "First source.", translated: "First. Second. Value 3.14!")], "sentence boundary commits first card")
+        let next = c.handle(.responseTextDelta(responseID: "r", itemID: "a", delta: " Next part"), now: t.addingTimeInterval(32))
+        guard case let .draft(secondID, secondDate, original, translated) = next.first else { fatalError("FAIL: expected second draft") }
+        check(secondID != firstID && secondDate == t.addingTimeInterval(31) && original.isEmpty && translated == " Next part", "new card contains only remaining translation")
+        let audio = c.handle(.responseAudioDelta(responseID: "r", itemID: "a", pcm: Data([1, 2])), now: t.addingTimeInterval(32))
+        check(audio == [.audio(pcm: Data([1, 2]), sampleRate: 24_000, epoch: 7, captionID: secondID)], "audio epoch and permission survive splitting")
+        _ = c.handle(.inputTranscriptionDelta(itemID: "u", delta: " Next source"), now: t.addingTimeInterval(33))
+        let done = c.handle(.responseTextDone(responseID: "r", itemID: "a", text: "First. Second. Value 3.14! Next part."), now: t.addingTimeInterval(34))
+        check(done == [.draft(id: secondID, date: secondDate, original: " Next source", translated: " Next part.")], "full text done strips committed prefix")
+        let completed = c.handle(.inputTranscriptionCompleted(itemID: "u", transcript: "First source. Next source."), now: t.addingTimeInterval(35))
+        check(completed == [.draft(id: secondID, date: secondDate, original: " Next source.", translated: " Next part.")], "full source completed strips committed prefix")
+        let final = c.handle(.responseDone(responseID: "r", outputItemIDs: ["a"], status: "completed", errorMessage: nil), now: t.addingTimeInterval(36))
+        check(final == [.commit(id: secondID, date: secondDate, original: "Next source.", translated: "Next part.")], "response done commits only second card")
+        check(c.flush().isEmpty, "flush does not duplicate final card")
+
+        var revised = LiveTranslateTurnCoordinator(audioEnabled: false, softSplitIntervalSeconds: 1)
+        _ = revised.handle(.conversationItemCreated(itemID: "a", role: "assistant", previousItemID: "u"), now: t)
+        _ = revised.handle(.inputTranscriptionDelta(itemID: "u", delta: "原始句子。"), now: t)
+        _ = revised.handle(.responseAudioTranscriptDelta(responseID: "r", itemID: "a", delta: "前面的句子。"), now: t.addingTimeInterval(1))
+        let revision = revised.handle(.responseAudioTranscriptDone(responseID: "r", itemID: "a", transcript: "前面的句子！后续。"), now: t.addingTimeInterval(1.1))
+        guard case let .draft(_, _, _, revisionText) = revision.first else { fatalError("FAIL: expected revised draft") }
+        check(revisionText == "后续。", "revised punctuation does not repeat committed text")
+        let revisionOriginal = revised.handle(.inputTranscriptionCompleted(itemID: "u", transcript: "原始句子！后续原文。"), now: t.addingTimeInterval(1.2))
+        guard case let .draft(_, _, revisionSource, _) = revisionOriginal.first else { fatalError("FAIL: expected revised source") }
+        check(revisionSource == "后续原文。", "revised source does not repeat committed text")
+        check(revised.flush().count == 1 && revised.flush().isEmpty, "flush commits remainder once")
+
+        var empty = LiveTranslateTurnCoordinator(audioEnabled: false, softSplitIntervalSeconds: 1)
+        _ = empty.handle(.responseTextDelta(responseID: "r", itemID: "a", delta: "结束。"), now: t)
+        _ = empty.handle(.responseTextDone(responseID: "r", itemID: "a", text: "结束。"), now: t.addingTimeInterval(1))
+        check(empty.handle(.responseDone(responseID: "r", outputItemIDs: ["a"], status: "completed", errorMessage: nil), now: t.addingTimeInterval(2)).isEmpty && empty.flush().isEmpty, "empty remainder is never committed")
+    }
+
+    private static func verifyLiveTranslateSoftSplitTransport() async throws {
+        let connection = MockWebSocketConnection()
+        connection.onSend = { frame, socket in
+            if case .text(let text) = frame, text.contains("session.update") {
+                socket.pushText(["type": "session.updated", "session": ["output_modalities": ["text"]]])
+            }
+        }
+        let actions = SendableBox<LiveTranslateAction>()
+        let config = LiveTranslateConfig(region: .beijing, workspaceID: "", targetLanguage: .english, audioEnabled: false)
+        let client = LiveTranslateClient(config: config, apiKey: "test-key", dialer: MockWebSocketDialer(connections: [connection]),
+            finishTimeoutSeconds: 0.01, heartbeatIntervalSeconds: 120, onAction: { actions.append($0) }, onError: { _, _ in })
+        try await client.start()
+        connection.pushText(["type": "session.created"])
+        try await Task.sleep(for: .milliseconds(100))
+        connection.pushText(["type": "response.text.delta", "response_id": "r", "item_id": "a", "delta": "First"])
+        try await Task.sleep(for: .milliseconds(100))
+        let framesBefore = connection.sentFrames
+        try await Task.sleep(for: .milliseconds(30100))
+        connection.pushText(["type": "response.text.delta", "response_id": "r", "item_id": "a", "delta": "."])
+        try await Task.sleep(for: .milliseconds(150))
+        check(actions.values.contains { if case .commit(_, _, _, "First.") = $0 { return true }; return false }, "client performs real timed soft split")
+        check(connection.sentFrames == framesBefore && !connection.closed, "soft split sends no WebSocket frames and keeps connection open")
+        await client.stop()
     }
 
     @MainActor

@@ -83,9 +83,9 @@ In online mode, TingQiao reads playback audio through ScreenCaptureKit and leave
 
 | Platform | Download | Requirements |
 | --- | --- | --- |
-| Mac | [TingQiao 0.3.3 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.3/TingQiao-macOS-arm64-0.3.3.dmg) | Apple silicon, macOS 14+ |
-| Android companion | [TingQiao Captions 0.3.7 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.3/TingQiao-Captions-Android-0.3.7.apk) | Android 8+ |
-| Integrity | [SHA-256 checksums](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.3/SHA256SUMS.txt) | Verify downloaded files |
+| Mac | [TingQiao 0.3.4 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.4/TingQiao-macOS-arm64-0.3.4.dmg) | Apple silicon, macOS 14+ |
+| Android companion | [TingQiao Captions 0.3.7 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.4/TingQiao-Captions-Android-0.3.7.apk) | Android 8+ |
+| Integrity | [SHA-256 checksums](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.4/SHA256SUMS.txt) | Verify downloaded files |
 
 Open the DMG and drag TingQiao to Applications. Install the APK on Android, or scan the Mac's Wi-Fi QR code with a phone camera and read captions directly in the browser. Mac and phone must share the same Wi-Fi for browser access.
 
@@ -93,14 +93,13 @@ The Mac preview uses a stable self-signed release identity and is not Apple-nota
 
 Local ASR weights are downloaded separately from the sources shown in settings. Each model can be removed individually.
 
-## What changed in 0.3.3
+## What changed in 0.3.4
 
-- Unified Speech Playback into Local Offline (`macOS System`, one-click `MeloTTS`, `Qwen3-TTS 0.6B`) and Cloud Online (`Microsoft Azure Speech TTS`), and enabled incremental per-sentence TTS + 30-char soft splitting for Soniox.
-- Added a customizable Meeting Assistant **Preset Button** (custom title, prompt, and last N sentences / minutes) synced across Mac (2×2 grid), floating window, Wi-Fi web page, and Android 0.3.7.
-- Added Android 0.3.7 in-app GitHub **Check for Updates** with SHA-256 verification; fixed floating-window enlarge outline, start-translation scroll jump, and mid-session Aliyun Vision Assist toggle reconnect.
-- [Release notes](docs/RELEASE-0.3.3.md).
+- Added **display-only ~30-second soft splitting** for Alibaba Cloud Qwen3.8 LiveTranslate: after 30 seconds in a long turn, TingQiao splits into a new caption card at the next sentence-ending punctuation without altering the cloud WebSocket/API stream.
+- Includes all Mac 0.3.3 and Android 0.3.7 features (two-tab Speech Playback with Microsoft Azure Speech TTS, unified MeloTTS, Soniox incremental TTS + 30-char soft split, cross-platform Assistant Preset Button, Android in-app Check for Updates).
+- [Release notes](docs/RELEASE-0.3.4.md).
 
-## Recognition models · 0.3.3
+## Recognition models · 0.3.4
 
 | Engine | Download | Installed | Language |
 | --- | --- | --- | --- |

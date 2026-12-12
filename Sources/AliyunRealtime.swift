@@ -310,13 +310,15 @@ struct LiveTranslateTurnCoordinator: Sendable {
 
     private struct Turn {
         var id: UUID
-        var date: Date
+        var segmentStartDate: Date
         var userItemID: String?
         var assistantItemID: String?
         var responseID: String?
-        var original: String = ""
+        var fullOriginal: String = ""
+        var committedOriginalPrefix: String = ""
         var originalCompleted: Bool = false
-        var translated: String = ""
+        var fullTranslated: String = ""
+        var committedTranslatedPrefix: String = ""
         var responseDone: Bool = false
         var committed: Bool = false
         var audioEpoch: Int
@@ -326,6 +328,7 @@ struct LiveTranslateTurnCoordinator: Sendable {
     private(set) var audioEnabled: Bool
     private(set) var confirmedAudioEnabled: Bool
     private(set) var audioEpoch: Int = 0
+    private let softSplitIntervalSeconds: TimeInterval
 
     private var turns: [UUID: Turn] = [:]
     private var turnOrder: [UUID] = []
@@ -336,10 +339,12 @@ struct LiveTranslateTurnCoordinator: Sendable {
     private var responseAudioAllowed: [String: Bool] = [:]
     private var mutedResponses = Set<String>()
 
-    init(audioEnabled: Bool, confirmedAudioEnabled: Bool = false, initialAudioEpoch: Int = 0) {
+    init(audioEnabled: Bool, confirmedAudioEnabled: Bool = false, initialAudioEpoch: Int = 0,
+         softSplitIntervalSeconds: TimeInterval = 30.0) {
         self.audioEnabled = audioEnabled
         self.confirmedAudioEnabled = confirmedAudioEnabled
         self.audioEpoch = initialAudioEpoch
+        self.softSplitIntervalSeconds = softSplitIntervalSeconds
     }
 
     mutating func setAudioEnabled(_ enabled: Bool, audioEpoch nextEpoch: Int? = nil) -> LiveTranslateAction? {
@@ -386,7 +391,7 @@ struct LiveTranslateTurnCoordinator: Sendable {
             if role == "assistant" {
                 let pairedUserID = (previousItemID?.isEmpty == false) ? previousItemID : nil
                 let id = pairAssistantItem(assistantItemID: itemID, userItemID: pairedUserID, now: now)
-                return emitState(for: id)
+                return emitState(for: id, now: now)
             } else if role == "user" {
                 _ = ensureTurn(userItemID: itemID, now: now)
                 return []
@@ -396,16 +401,16 @@ struct LiveTranslateTurnCoordinator: Sendable {
         case .inputTranscriptionDelta(let itemID, let delta):
             guard !delta.isEmpty else { return [] }
             let id = ensureTurn(userItemID: itemID.isEmpty ? nil : itemID, now: now)
-            turns[id]?.original += delta
-            return emitState(for: id)
+            turns[id]?.fullOriginal += delta
+            return emitState(for: id, now: now)
 
         case .inputTranscriptionCompleted(let itemID, let transcript):
             let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { return [] }
             let id = ensureTurn(userItemID: itemID.isEmpty ? nil : itemID, now: now)
-            turns[id]?.original = cleaned
+            turns[id]?.fullOriginal = cleaned
             turns[id]?.originalCompleted = true
-            return emitState(for: id)
+            return emitState(for: id, now: now)
 
         case .responseCreated(let responseID):
             guard !responseID.isEmpty else { return [] }
@@ -431,24 +436,24 @@ struct LiveTranslateTurnCoordinator: Sendable {
             guard !delta.isEmpty else { return [] }
             let id = ensureTurn(assistantItemID: itemID.isEmpty ? nil : itemID,
                                 responseID: responseID.isEmpty ? nil : responseID, now: now)
-            turns[id]?.translated += delta
-            return emitState(for: id)
+            turns[id]?.fullTranslated += delta
+            return emitState(for: id, now: now)
 
         case .responseTextDone(let responseID, let itemID, let text):
             let id = ensureTurn(assistantItemID: itemID.isEmpty ? nil : itemID,
                                 responseID: responseID.isEmpty ? nil : responseID, now: now)
             if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                turns[id]?.translated = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                turns[id]?.fullTranslated = text.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            return emitState(for: id)
+            return emitState(for: id, now: now)
 
         case .responseAudioTranscriptDone(let responseID, let itemID, let transcript):
             let id = ensureTurn(assistantItemID: itemID.isEmpty ? nil : itemID,
                                 responseID: responseID.isEmpty ? nil : responseID, now: now)
             if let transcript, !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                turns[id]?.translated = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                turns[id]?.fullTranslated = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            return emitState(for: id)
+            return emitState(for: id, now: now)
 
         case .responseAudioDelta(let responseID, let itemID, let pcm):
             guard audioEnabled, confirmedAudioEnabled, !pcm.isEmpty else { return [] }
@@ -475,12 +480,12 @@ struct LiveTranslateTurnCoordinator: Sendable {
                 ?? outputItemIDs.compactMap { byAssistantItemID[$0] }.first
             if let id = matchedID, var turn = turns[id] {
                 turn.responseDone = true
-                let original = turn.original.trimmingCharacters(in: .whitespacesAndNewlines)
-                let translated = turn.translated.trimmingCharacters(in: .whitespacesAndNewlines)
+                let original = Self.remainder(turn.fullOriginal, after: turn.committedOriginalPrefix).trimmingCharacters(in: .whitespacesAndNewlines)
+                let translated = Self.remainder(turn.fullTranslated, after: turn.committedTranslatedPrefix).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !original.isEmpty || !translated.isEmpty {
                     turn.committed = true
                     turns[id] = turn
-                    actions.append(.commit(id: turn.id, date: turn.date, original: original, translated: translated))
+                    actions.append(.commit(id: turn.id, date: turn.segmentStartDate, original: original, translated: translated))
                 } else {
                     turns[id] = turn
                 }
@@ -497,25 +502,68 @@ struct LiveTranslateTurnCoordinator: Sendable {
         var actions: [LiveTranslateAction] = []
         for id in turnOrder {
             guard var turn = turns[id], !turn.committed else { continue }
-            let original = turn.original.trimmingCharacters(in: .whitespacesAndNewlines)
-            let translated = turn.translated.trimmingCharacters(in: .whitespacesAndNewlines)
+            let original = Self.remainder(turn.fullOriginal, after: turn.committedOriginalPrefix).trimmingCharacters(in: .whitespacesAndNewlines)
+            let translated = Self.remainder(turn.fullTranslated, after: turn.committedTranslatedPrefix).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !original.isEmpty || !translated.isEmpty else { continue }
             turn.committed = true
             turns[id] = turn
-            actions.append(.commit(id: turn.id, date: turn.date, original: original, translated: translated))
+            actions.append(.commit(id: turn.id, date: turn.segmentStartDate, original: original, translated: translated))
         }
         return actions
     }
 
-    private mutating func emitState(for id: UUID) -> [LiveTranslateAction] {
-        guard let turn = turns[id] else { return [] }
-        let original = turn.original.trimmingCharacters(in: .whitespacesAndNewlines)
-        let translated = turn.translated.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !original.isEmpty || !translated.isEmpty else { return [] }
-        if turn.committed {
-            return [.commit(id: turn.id, date: turn.date, original: original, translated: translated)]
+    private static func remainder(_ full: String, after prefix: String) -> String {
+        guard !prefix.isEmpty else { return full }
+        if full.hasPrefix(prefix) { return String(full.dropFirst(prefix.count)) }
+        // A final transcript can revise the committed text. Look for an unchanged
+        // anchor near its end to account for small insertions or deletions.
+        let anchor = String(prefix.suffix( min(12, prefix.count)))
+        let expected = prefix.count
+        let lower = max(0, expected - anchor.count - 24)
+        let upper = min(full.count, expected + 24)
+        if lower < upper {
+            let start = full.index(full.startIndex, offsetBy: lower)
+            let end = full.index(full.startIndex, offsetBy: upper)
+            if let range = full.range(of: anchor, options: .backwards, range: start..<end) {
+                return String(full[range.upperBound...])
+            }
         }
-        return [.draft(id: turn.id, date: turn.date, original: turn.original, translated: turn.translated)]
+        return String(full.dropFirst(min(prefix.count, full.count)))
+    }
+
+    private static func endsSentence(_ text: String) -> Bool {
+        guard let last = text.trimmingCharacters(in: .whitespacesAndNewlines).last else { return false }
+        return "。！？!?.".contains(last)
+    }
+
+    private mutating func emitState(for id: UUID, now: Date) -> [LiveTranslateAction] {
+        guard var turn = turns[id] else { return [] }
+        let original = Self.remainder(turn.fullOriginal, after: turn.committedOriginalPrefix)
+        let translated = Self.remainder(turn.fullTranslated, after: turn.committedTranslatedPrefix)
+        let cleanOriginal = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTranslated = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanOriginal.isEmpty || !cleanTranslated.isEmpty else { return [] }
+        if turn.committed {
+            return [.commit(id: turn.id, date: turn.segmentStartDate, original: cleanOriginal, translated: cleanTranslated)]
+        }
+        if now.timeIntervalSince(turn.segmentStartDate) >= softSplitIntervalSeconds,
+           !cleanTranslated.isEmpty, Self.endsSentence(translated) {
+            let action = LiveTranslateAction.commit(id: id, date: turn.segmentStartDate, original: cleanOriginal, translated: cleanTranslated)
+            turn.committedOriginalPrefix = turn.fullOriginal
+            turn.committedTranslatedPrefix = turn.fullTranslated
+            let newID = UUID()
+            turn.id = newID
+            turn.segmentStartDate = now
+            turn.committed = false
+            turns.removeValue(forKey: id)
+            turns[newID] = turn
+            if let index = turnOrder.firstIndex(of: id) { turnOrder[index] = newID }
+            for (key, value) in byUserItemID where value == id { byUserItemID[key] = newID }
+            for (key, value) in byAssistantItemID where value == id { byAssistantItemID[key] = newID }
+            for (key, value) in byResponseID where value == id { byResponseID[key] = newID }
+            return [action]
+        }
+        return [.draft(id: turn.id, date: turn.segmentStartDate, original: original, translated: translated)]
     }
 
     private mutating func pairAssistantItem(assistantItemID: String, userItemID: String?, now: Date) -> UUID {
@@ -525,7 +573,10 @@ struct LiveTranslateTurnCoordinator: Sendable {
         if let asstUUID = existingAsst, let userUUID = existingUser, asstUUID != userUUID,
            let asstTurn = turns[asstUUID], var userTurn = turns[userUUID] {
             // Merge assistant turn into user turn so one stable UUID represents the pair.
-            if userTurn.translated.isEmpty { userTurn.translated = asstTurn.translated }
+            if userTurn.fullTranslated.isEmpty {
+                userTurn.fullTranslated = asstTurn.fullTranslated
+                userTurn.committedTranslatedPrefix = asstTurn.committedTranslatedPrefix
+            }
             if userTurn.responseID == nil { userTurn.responseID = asstTurn.responseID }
             userTurn.assistantItemID = assistantItemID
             userTurn.responseDone = userTurn.responseDone || asstTurn.responseDone
@@ -587,7 +638,7 @@ struct LiveTranslateTurnCoordinator: Sendable {
         let epoch = responseID.flatMap { responseAudioEpoch[$0] } ?? audioEpoch
         let allowed = responseID.flatMap { responseAudioAllowed[$0] }
             ?? (audioEnabled && confirmedAudioEnabled && (responseID.map { !mutedResponses.contains($0) } ?? true))
-        let turn = Turn(id: id, date: now, userItemID: userItemID, assistantItemID: assistantItemID,
+        let turn = Turn(id: id, segmentStartDate: now, userItemID: userItemID, assistantItemID: assistantItemID,
                         responseID: responseID, audioEpoch: epoch, audioAllowed: allowed)
         turns[id] = turn
         turnOrder.append(id)
