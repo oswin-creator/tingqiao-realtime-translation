@@ -3,19 +3,24 @@ import SwiftUI
 
 struct RecordActions: View {
     @ObservedObject var model: AppModel
+    var historyMode: Bool = false
     var body: some View {
         HStack(spacing: 12) {
-            Button { model.export() } label: { Label("导出 TXT", systemImage: "square.and.arrow.up") }
-                .disabled(model.allCaptions.isEmpty)
-            Button { model.clearHistory() } label: { Label("清空记录", systemImage: "trash") }
-                .disabled(model.visibleJobs.isEmpty || model.isClearing)
-            if model.canUndoClear {
-                Menu {
-                    Button("撤销上一次清空") { model.undoClear() }
-                    Divider()
-                    Button("永久删除最近清除的记录（\(model.deletedCount) 段）") { model.purgeDeleted() }
-                } label: { Label("撤销清空", systemImage: "arrow.uturn.backward") }
-                .menuStyle(.borderlessButton).fixedSize()
+            if historyMode {
+                Button { model.export() } label: { Label("导出全部 TXT", systemImage: "square.and.arrow.up") }
+                    .disabled(!model.hasAnyHistoryRecords)
+                Button { model.permanentlyClearAllHistory() } label: { Label("永久清空全部", systemImage: "trash") }
+                    .disabled(model.jobs.isEmpty || model.isClearing)
+            } else {
+                Button { model.exportCurrentView() } label: { Label("导出 TXT", systemImage: "square.and.arrow.up") }
+                    .disabled(!model.hasAnyMainCaptions)
+                Button { model.clearMainDisplay() } label: { Label("清空当前界面", systemImage: "eraser") }
+                    .disabled(!model.hasAnyMainCaptions)
+                    .help("仅清空主界面、悬浮窗与会议助手的本次上下文，不影响「会议记录」里的历史场次")
+                if model.canUndoClearMainDisplay {
+                    Button { model.undoClearMainDisplay() } label: { Label("撤销清空", systemImage: "arrow.uturn.backward") }
+                        .help("恢复刚刚清空的主界面记录")
+                }
             }
         }.font(.system(size: 11)).buttonStyle(.plain).foregroundStyle(Palette.muted)
     }
@@ -240,28 +245,32 @@ struct FloatingCaptions: View {
                 Spacer()
                 AssistantButtons(model: model, compact: true)
             }.padding(.horizontal, 13).padding(.vertical, 4)
-            Divider().overlay(Palette.line).opacity(model.settings.floatingOpacity)
-            if model.floatingCaptions.isEmpty {
-                Text("等待下一句对话…").foregroundStyle(Palette.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
+            Rectangle().fill(Palette.line).frame(height: 0.5).opacity(model.settings.floatingOpacity)
+            let floatingItems = model.floatingCaptions
+            if floatingItems.isEmpty {
+                Text("等待字幕…").foregroundStyle(Palette.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                CaptionScroll(followsLatest: $model.floatingFollowsLatest, captions: model.floatingCaptions,
-                              hasMore: model.hasMoreFloatingCaptions, onNearTop: { model.loadMoreFloatingCaptions() }) {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        if model.hasMoreFloatingCaptions {
-                            Button("向上滚动或点击加载更早 200 条") { model.loadMoreFloatingCaptions() }
-                                .buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(Palette.muted)
-                                .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 2)
-                        }
-                        ForEach(model.floatingCaptions) { caption in
-                            floatingCard(caption)
-                        }
-                    }.padding(10)
+                if !model.floatingFollowsLatest && model.hasMoreFloatingCaptions {
+                    Button("加载更早字幕") { model.loadMoreFloatingCaptions() }
+                        .buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(Palette.muted)
+                        .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 3)
                 }
+                MeetingCaptionList(captions: floatingItems,
+                                   showOriginal: model.settings.showOriginal,
+                                   fontSize: model.settings.floatingFontSize,
+                                   reading: model.spoken.reading,
+                                   followsLatest: $model.floatingFollowsLatest,
+                                   floatingOpacity: model.settings.floatingOpacity,
+                                   hasMoreHistory: model.hasMoreFloatingCaptions,
+                                   onLoadMore: { model.loadMoreFloatingCaptions() },
+                                   onDelete: nil)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.vertical, 6)
             }
             AssistantReplyRegion(presentation: model.assistantPresentation, compact: true)
-        }.background(LinearGradient(colors: [.white.opacity(model.settings.floatingOpacity), Palette.canvas.opacity(model.settings.floatingOpacity), Palette.sidebar.opacity(model.settings.floatingOpacity)], startPoint: .topLeading, endPoint: .bottomTrailing))
+        }.background(Palette.canvas.opacity(model.settings.floatingOpacity))
             .environment(\.captionSurfaceOpacity, model.settings.floatingOpacity)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
             .ignoresSafeArea(.container, edges: .top).preferredColorScheme(.light)
     }
     @ViewBuilder

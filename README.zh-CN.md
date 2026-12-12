@@ -32,7 +32,7 @@
 | --- | --- |
 | **线上与线下收音** | 线上读取系统或指定应用的声音，线下选择电脑、USB 或蓝牙麦克风。 |
 | **16 种语言可选** | 原文和译文分别选择。Whisper 的多种语言共用一份模型。 |
-| **本地与在线识别** | Apple 系统识别、Whisper Turbo、Whisper Large V3、Qwen3-ASR-1.7B，以及阿里云百炼在线识别与实时翻译。本地模型按需下载。 |
+| **本地与云端识别** | 本地/单独识别（Apple 系统识别、Whisper Turbo、Whisper Large V3、Qwen3-ASR-1.7B、阿里云在线识别）与云端一体化实时翻译（阿里云 Qwen3.8 LiveTranslate 支持 480p 画面辅助，以及 Soniox Real-Time Translation）。 |
 | **自由选择翻译服务** | 谷歌免 Key 试用接口、Google Cloud、Index-Translate，以及兼容 Chat Completions 的自定义接口（支持可选两段式预翻译）。 |
 | **结合上文翻译** | 可参考前面 1–6 段原文和已有译文，当前字幕只显示本段的翻译。 |
 | **桌面悬浮字幕** | 多句历史滚动、回到最新、透明度、始终置顶、独立字号和窗口缩放。 |
@@ -84,9 +84,9 @@ Apple 识别范围取决于系统和语言资源。在「翻译设置 → 语音
 
 | 平台 | 下载文件 | 系统要求 |
 | --- | --- | --- |
-| Mac | [听桥 0.2.61 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.61/TingQiao-macOS-arm64-0.2.61.dmg) | Apple 芯片，macOS 14+ |
-| 安卓随身字幕 | [听桥字幕 0.3.6 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.61/TingQiao-Captions-Android-0.3.6.apk) | Android 8+ |
-| 文件校验 | [SHA-256 校验值](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.61/SHA256SUMS.txt) | 可用于核对下载完整性 |
+| Mac | [听桥 0.3.0 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.0/TingQiao-macOS-arm64-0.3.0.dmg) | Apple 芯片，macOS 14+ |
+| 安卓随身字幕 | [听桥字幕 0.3.6 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.0/TingQiao-Captions-Android-0.3.6.apk) | Android 8+ |
+| 文件校验 | [SHA-256 校验值](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.0/SHA256SUMS.txt) | 可用于核对下载完整性 |
 
 Mac 打开 DMG，把听桥拖进「应用程序」。安卓下载 APK 安装。也可以让手机与电脑连接同一个 Wi-Fi，用手机相机扫描 Mac 二维码，在浏览器直接看字幕，无需下载 App。
 
@@ -94,14 +94,14 @@ Mac 测试包使用固定自签名证书，尚未经过 Apple 公证，首次打
 
 本地识别模型在 App 中按需单独下载，每个模型都可单独移除。
 
-## 0.2.61 更新
+## 0.3.0 更新
 
-- 修复右侧功能栏因助手按钮撑宽导致的右边缘裁切问题，调整为两行等宽对齐布局。
-- 修复应用内「检查更新」下载后不自动退出的问题，下载校验完成后自动关闭并重新打开新版本。
-- 包含小屏自适应窗口（最小 `720 × 500`）、阿里云百炼在线识别与实时翻译、两段式整句优化与翻译、会议助手「自由提问」以及 200 条分页加载。
-- [查看发布说明](docs/RELEASE-0.2.61.md)。
+- 新增 **480p 画面辅助翻译**（阿里云 Qwen3.8 LiveTranslate 专属）：全内存截屏与轻量比对、三档灵敏度、三种检测方式、主界面底栏快捷开关与断线重连补帧。
+- 新增 **Soniox Real-Time Translation**（支持专业术语词库与断线续传），并全面强化阿里云 Qwen3.8 的独立心跳、有声无回音兜底与 15 秒未确认音频回滚补传。
+- 纠偏「语音识别」为「本地 / 单独识别」与「云端一体化实时翻译」双栏分段，打磨整体视觉质感与克制微交互；悬浮窗切换 `NSTableView` 消除卡死，新版「会议记录」按场次折叠展示精确起止时间与时长，并将多把 API Key 合并为单条钥匙串记录。
+- [查看发布说明](docs/RELEASE-0.3.0.md)。
 
-## 识别模型 · 0.2.61
+## 识别模型 · 0.3.0
 
 | 引擎 | 下载大小 | 安装后 | 语言 |
 | --- | --- | --- | --- |

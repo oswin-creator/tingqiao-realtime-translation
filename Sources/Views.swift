@@ -1,15 +1,59 @@
 import SwiftUI
 import AppKit
+import ApplicationServices
 import CoreImage.CIFilterBuiltins
 
 enum Palette {
-    static let canvas = Color(red: 0.965, green: 0.970, blue: 0.985)
-    static let sidebar = Color(red: 0.945, green: 0.950, blue: 0.975)
-    static let ink = Color(red: 0.14, green: 0.17, blue: 0.26)
-    static let muted = Color(red: 0.52, green: 0.55, blue: 0.64)
-    static let accent = Color(red: 0.39, green: 0.37, blue: 0.88)
-    static let line = Color(red: 0.90, green: 0.91, blue: 0.95)
-    static let mint = Color(red: 0.16, green: 0.65, blue: 0.51)
+    static let canvas = Color(red: 0.955, green: 0.963, blue: 0.977)
+    static let sidebar = Color(red: 0.922, green: 0.936, blue: 0.957)
+    static let ink = Color(red: 0.14, green: 0.18, blue: 0.25)
+    static let muted = Color(red: 0.36, green: 0.41, blue: 0.50)
+    static let accent = Color(red: 0.32, green: 0.35, blue: 0.66)
+    static let line = Color(red: 0.42, green: 0.49, blue: 0.60).opacity(0.19)
+    static let mint = Color(red: 0.21, green: 0.64, blue: 0.52)
+}
+
+private final class ButtonHoverState: ObservableObject {
+    @Published var hovered = false
+}
+
+struct InteractiveButtonStyle: ButtonStyle {
+    var cornerRadius: CGFloat = 10
+    var lift = false
+    var fill = Color.clear
+
+    func makeBody(configuration: Configuration) -> some View {
+        Surface(configuration: configuration, cornerRadius: cornerRadius, lift: lift, fill: fill)
+    }
+
+    private struct Surface: View {
+        let configuration: Configuration
+        let cornerRadius: CGFloat
+        let lift: Bool
+        let fill: Color
+        @StateObject private var state = ButtonHoverState()
+        @Environment(\.isEnabled) private var enabled
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        var body: some View {
+            let highlighted = enabled && state.hovered
+            let pressed = enabled && configuration.isPressed
+            configuration.label
+                .background(fill, in: RoundedRectangle(cornerRadius: cornerRadius))
+                .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
+                .overlay {
+                    RoundedRectangle(cornerRadius: cornerRadius)
+                        .strokeBorder(Palette.accent.opacity(highlighted ? 0.23 : 0), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+                .opacity(enabled ? 1 : 0.48)
+                .offset(y: highlighted && lift && !pressed && !reduceMotion ? -1 : 0)
+                .scaleEffect(pressed && !reduceMotion ? 0.98 : 1)
+                .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.78), value: pressed)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: highlighted)
+                .onHover { state.hovered = $0 }
+        }
+    }
 }
 
 struct SoftCard<Content: View>: View {
@@ -17,9 +61,9 @@ struct SoftCard<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
         content.padding(padding).frame(maxWidth: .infinity, alignment: .leading)
-            .background(.white, in: RoundedRectangle(cornerRadius: 18))
-            .overlay(RoundedRectangle(cornerRadius: 18).stroke(Palette.line.opacity(0.75), lineWidth: 1))
-            .shadow(color: Palette.ink.opacity(0.025), radius: 18, y: 5)
+            .background(.white.opacity(0.94), in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Palette.line, lineWidth: 0.75).allowsHitTesting(false))
+            .shadow(color: Palette.ink.opacity(0.045), radius: 16, y: 5)
     }
 }
 
@@ -51,7 +95,7 @@ struct RevealableKeyField: View {
                     .font(.system(size: 12))
                     .foregroundStyle(Palette.muted)
                     .frame(width: 24, height: 24)
-            }.buttonStyle(.plain)
+            }.buttonStyle(InteractiveButtonStyle(cornerRadius: 9))
                 .help(state.revealed ? "隐藏 API Key" : "显示 API Key")
                 .accessibilityLabel(state.revealed ? "隐藏 API Key" : "显示 API Key")
         }
@@ -62,7 +106,7 @@ struct WorkspaceLayout {
     var size = CGSize(width: 1120, height: 740)
     var compactSidebar: Bool { size.width < 900 }
     var compactHeight: Bool { size.height < 600 }
-    var narrowControlBar: Bool { size.width < 840 }
+    var narrowControlBar: Bool { size.width - sidebarWidth < 790 }
     var density: CGFloat { min(1, max(0, (size.height - 520) / 280)) }
     var width: CGFloat { min(1, max(0, (size.width - 760) / 420)) }
     var padding: CGFloat { 12 + 12 * density }
@@ -101,7 +145,6 @@ private struct WorkspaceView: View {
             Sidebar(model: model)
             VStack(spacing: 0) {
                 header(layout)
-                Divider().overlay(Palette.line)
                 Group {
                     switch model.section {
                     case "手机字幕": PhoneSettingsView(model: model)
@@ -123,6 +166,7 @@ private struct WorkspaceView: View {
         }
         .foregroundStyle(Palette.ink)
         .font(.system(size: 13))
+        .tint(Palette.accent)
         .frame(minWidth: 720, minHeight: 500)
         .preferredColorScheme(.light)
         .sheet(isPresented: $model.choosingMeetingDomains) {
@@ -131,42 +175,35 @@ private struct WorkspaceView: View {
         .onAppear { model.loadSecrets(); model.offerWalkthrough() }
     }
     private func header(_ layout: WorkspaceLayout) -> some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(model.section).font(.system(size: 18 + 5 * layout.density, weight: .semibold)).lineLimit(1)
-                if !layout.compactHeight {
-                    Text(subtitle).font(.system(size: 12)).foregroundStyle(Palette.muted).lineLimit(1)
-                }
-            }
+        HStack(spacing: 12) {
+            Text(model.section == "问答大模型设置" ? "会议助手" : model.section)
+                .font(.system(size: 19 + 4 * layout.density, weight: .semibold)).lineLimit(1)
             Spacer()
             Button { model.beginWalkthrough() } label: {
                 Label("使用引导", systemImage: "questionmark.circle")
                     .font(.system(size: 11)).foregroundStyle(Palette.muted)
-            }.buttonStyle(.plain).padding(.trailing, 10)
+            }.buttonStyle(.plain)
             if model.isRunning {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     let seconds = Int(context.date.timeIntervalSince(model.startedAt ?? context.date))
                     Label(String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60), systemImage: "clock").monospacedDigit().foregroundStyle(Palette.muted)
-                }.padding(.trailing, 14)
+                }.font(.system(size: 11))
             }
-            Label(model.isRunning ? "收音进行中" : "准备就绪", systemImage: model.isRunning ? "waveform" : "checkmark.circle")
-                .font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.mint)
-                .padding(.horizontal, 13).padding(.vertical, 9).background(Palette.mint.opacity(0.08), in: Capsule())
-        }.padding(.horizontal, layout.padding + 4).padding(.top, 12 + 12 * layout.density).padding(.bottom, 8 + 10 * layout.density)
-    }
-    private var subtitle: String {
-        switch model.section {
-        case "手机字幕": return "把字幕带到手边，专注眼前的交流。"
-        case "语音播报": return "选一个声音，让译文在耳机里跟上对话。"
-        case "翻译设置": return "选择适合你的语言和翻译服务。"
-        case "问答大模型设置": return "设置会议助手的接口与回复长度。"
-        case "会议记录": return "原文与译文，随时回看。"
-        default: return "跨过语言，跟上每一段对话。"
-        }
+            HStack(spacing: 6) {
+                Circle().fill(model.isRunning ? Palette.mint : Palette.muted.opacity(0.38)).frame(width: 6, height: 6)
+                Text(model.isRunning ? "收音进行中" : "准备就绪")
+            }
+            .font(.system(size: 11, weight: .medium)).foregroundStyle(model.isRunning ? Palette.ink : Palette.muted)
+            .padding(.horizontal, 11).padding(.vertical, 6)
+            .background(model.isRunning ? Palette.mint.opacity(0.10) : Palette.line.opacity(0.55), in: Capsule())
+            .animation(.easeOut(duration: 0.18), value: model.isRunning)
+        }.padding(.horizontal, layout.padding + 4).padding(.vertical, 10 + 6 * layout.density)
+            .background(.ultraThinMaterial)
     }
     private func footer(_ layout: WorkspaceLayout) -> some View {
         HStack(spacing: 8) {
             Circle().fill(model.isReconnecting ? .orange : model.isRunning ? Palette.mint : Palette.muted.opacity(0.5)).frame(width: 6, height: 6)
+                .animation(.easeOut(duration: 0.18), value: model.isRunning)
             Text(model.status).font(.system(size: 11)).lineLimit(1)
             Spacer()
             if model.pendingCount > 0 { Text("\(model.pendingCount) 段待处理").font(.system(size: 11)).foregroundStyle(Palette.accent) }
@@ -175,7 +212,8 @@ private struct WorkspaceView: View {
             }.buttonStyle(.plain).help("导出故障记录").accessibilityLabel("导出故障记录")
             AppUpdateButton(model: model, updates: model.appUpdates)
             Text("听桥 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")").font(.system(size: 11)).foregroundStyle(Palette.muted)
-        }.foregroundStyle(Palette.muted).padding(.horizontal, layout.padding + 4).padding(.vertical, 8 + 5 * layout.density).background(.white.opacity(0.65))
+        }.foregroundStyle(Palette.muted).padding(.horizontal, layout.padding + 4).padding(.vertical, 7 + 4 * layout.density)
+            .background(.ultraThinMaterial)
     }
 }
 
@@ -231,64 +269,69 @@ struct Sidebar: View {
     @ObservedObject var model: AppModel
     @Environment(\.workspaceLayout) private var layout
     let items = [("会议翻译", "waveform"), ("手机字幕", "iphone"), ("语音播报", "headphones"), ("会议记录", "text.book.closed"), ("翻译设置", "slider.horizontal.3"), ("问答大模型设置", "bubble.left.and.bubble.right")]
+
     var body: some View {
-        VStack(alignment: layout.compactSidebar ? .center : .leading, spacing: 0) {
-            if layout.compactSidebar {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11).fill(LinearGradient(colors: [Palette.accent, Color(red: 0.52, green: 0.46, blue: 0.94)], startPoint: .topLeading, endPoint: .bottomTrailing)).frame(width: 34, height: 34)
-                    Image(systemName: "waveform").font(.system(size: 17, weight: .semibold)).foregroundStyle(.white)
-                }.padding(.top, 28 + 12 * layout.density).padding(.bottom, 16 + 10 * layout.density)
-                    .help("听桥 TingQiao")
-                ForEach(items, id: \.0) { title, icon in
-                    let label = title == "问答大模型设置" ? "会议助手" : title
-                    Button { model.section = title } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: icon).font(.system(size: 15))
-                                .frame(width: 40, height: 36)
-                                .foregroundStyle(model.section == title ? Palette.accent : Palette.muted)
-                                .background(model.section == title ? .white : .clear, in: RoundedRectangle(cornerRadius: 10))
-                            if title == "手机字幕", model.phoneEnabled {
-                                Circle().fill(Palette.mint).frame(width: 5, height: 5).padding(6)
-                            }
-                        }
-                    }.buttonStyle(.plain).padding(.bottom, 5).help(label).accessibilityLabel(label)
+        VStack(alignment: layout.compactSidebar ? .center : .leading, spacing: 5) {
+            HStack(spacing: 10) {
+                Image(systemName: "waveform.circle").font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(Palette.accent).frame(width: 36, height: 36)
+                    .background(Palette.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                    .accessibilityHidden(true)
+                if !layout.compactSidebar {
+                    Text("听桥").font(.system(size: 21, weight: .semibold))
                 }
-                Spacer(minLength: 8)
-                Image(systemName: "lock.shield").font(.system(size: 12)).foregroundStyle(Palette.muted)
-                    .padding(.bottom, 16).help("记录保存在这台 Mac")
-            } else {
-                HStack(spacing: 11) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 13).fill(LinearGradient(colors: [Palette.accent, Color(red: 0.52, green: 0.46, blue: 0.94)], startPoint: .topLeading, endPoint: .bottomTrailing)).frame(width: 34 + 8 * layout.density, height: 34 + 8 * layout.density)
-                        Image(systemName: "waveform").font(.system(size: 18 + 4 * layout.density, weight: .semibold)).foregroundStyle(.white)
-                    }
-                    VStack(alignment: .leading, spacing: 3) { Text("听桥").font(.system(size: 21 + 2 * layout.density, weight: .bold)); Text("TINGQIAO").font(.system(size: 8, weight: .semibold, design: .rounded)).tracking(2).foregroundStyle(Palette.muted) }
-                }.padding(.top, 26 + 20 * layout.density).padding(.bottom, 14 + 18 * layout.density).padding(.horizontal, 18)
-                if !layout.compactHeight {
-                    Text("工作空间").font(.system(size: 10, weight: .medium)).foregroundStyle(Palette.muted).padding(.leading, 24).padding(.bottom, 10)
-                }
-                ForEach(items, id: \.0) { title, icon in
-                    Button { model.section = title } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: icon).font(.system(size: 15)).frame(width: 22)
-                            Text(title == "问答大模型设置" ? "会议助手" : title).font(.system(size: 12 + layout.density, weight: model.section == title ? .semibold : .regular)).lineLimit(1)
-                            Spacer()
-                            if title == "手机字幕", model.phoneEnabled { Circle().fill(Palette.mint).frame(width: 5, height: 5) }
-                        }.foregroundStyle(model.section == title ? Palette.accent : Palette.muted)
-                            .padding(.horizontal, 12).padding(.vertical, 8 + 4 * layout.density)
-                            .background(model.section == title ? .white : .clear, in: RoundedRectangle(cornerRadius: 11))
-                    }.buttonStyle(.plain).padding(.horizontal, 12).padding(.bottom, 4 + 2 * layout.density)
-                }
-                Spacer(minLength: 8)
-                if !layout.compactHeight {
-                    HStack {
-                        Image(systemName: "sparkle").foregroundStyle(Palette.accent)
-                        Text("让每一句，都听得懂").font(.system(size: 11, weight: .medium)).lineLimit(1)
-                    }.padding(10 + 5 * layout.density).frame(maxWidth: .infinity, alignment: .leading).background(.white.opacity(0.65), in: RoundedRectangle(cornerRadius: 14)).padding(.horizontal, 12).padding(.bottom, 10)
-                }
-                HStack(spacing: 7) { Image(systemName: "lock.shield"); Text("记录保存在这台 Mac").lineLimit(1) }.font(.system(size: 10)).foregroundStyle(Palette.muted).padding(.leading, 20).padding(.bottom, 14 + 8 * layout.density)
             }
-        }.frame(width: layout.sidebarWidth).background(Palette.sidebar)
+            .padding(.horizontal, layout.compactSidebar ? 0 : 18)
+            .padding(.top, 19 + 12 * layout.density).padding(.bottom, 15 + 7 * layout.density)
+            .help("听桥")
+
+            ForEach(items, id: \.0) { title, icon in
+                navigationButton(title: title, icon: icon)
+            }
+
+            Spacer(minLength: 8)
+            HStack(spacing: 7) {
+                Image(systemName: "lock.shield")
+                if !layout.compactSidebar { Text("记录保存在这台 Mac").lineLimit(1) }
+            }
+            .font(.system(size: 10)).foregroundStyle(Palette.muted)
+            .padding(.horizontal, layout.compactSidebar ? 0 : 18).padding(.bottom, 12 + 6 * layout.density)
+            .help("记录保存在这台 Mac")
+        }
+        .frame(width: layout.sidebarWidth)
+        .background(Palette.sidebar.opacity(0.72))
+        .background(.ultraThinMaterial)
+    }
+
+    private func navigationButton(title: String, icon: String) -> some View {
+        let selected = model.section == title
+        let label = title == "问答大模型设置" ? "会议助手" : title
+        let connected = title == "手机字幕" && model.phoneEnabled
+        return Button { model.section = title } label: {
+            Group {
+                if layout.compactSidebar {
+                    Image(systemName: icon).font(.system(size: 15, weight: selected ? .semibold : .regular))
+                        .frame(width: 40, height: 36)
+                        .overlay(alignment: .topTrailing) {
+                            if connected { Circle().fill(Palette.mint).frame(width: 5, height: 5).padding(5) }
+                        }
+                } else {
+                    HStack(spacing: 9) {
+                        Image(systemName: icon).font(.system(size: 14)).frame(width: 20)
+                        Text(label).font(.system(size: 13, weight: selected ? .semibold : .regular)).lineLimit(1)
+                        Spacer(minLength: 0)
+                        if connected { Circle().fill(Palette.mint).frame(width: 5, height: 5) }
+                    }.padding(.horizontal, 10).frame(height: 36)
+                }
+            }
+            .foregroundStyle(selected ? Palette.accent : Palette.muted)
+            .background(selected ? Palette.accent.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .animation(.easeOut(duration: 0.18), value: selected)
+        }
+        .buttonStyle(InteractiveButtonStyle())
+        .padding(.horizontal, layout.compactSidebar ? 0 : 11)
+        .help(label).accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -320,10 +363,11 @@ struct MeetingView: View {
                             Label(mode.rawValue, systemImage: mode.icon).font(.system(size: 12, weight: .medium)).padding(.horizontal, 12 + 3 * layout.density).padding(.vertical, 8 + 3 * layout.density)
                                 .foregroundStyle(model.settings.mode == mode ? Palette.accent : Palette.muted)
                                 .background(model.settings.mode == mode ? .white : .clear, in: RoundedRectangle(cornerRadius: 9))
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(InteractiveButtonStyle(cornerRadius: 9))
                     }
-                }.padding(4).background(Palette.canvas, in: RoundedRectangle(cornerRadius: 12)).disabled(model.isRunning || model.isStarting || model.isStopping)
-                Rectangle().fill(Palette.line).frame(width: 1, height: 32)
+                }.padding(4).background(Palette.canvas, in: RoundedRectangle(cornerRadius: 12))
+                    .animation(.easeOut(duration: 0.18), value: model.settings.mode)
+                    .disabled(model.isRunning || model.isStarting || model.isStopping)
                 VStack(alignment: .leading, spacing: 5) {
                     SmallLabel(title: model.settings.mode == .online ? "声音来源" : "麦克风")
                     if model.settings.mode == .online {
@@ -356,7 +400,7 @@ struct MeetingView: View {
                 Button { model.settings.showOriginal.toggle(); model.settings.save() } label: { Label(model.settings.showOriginal ? "双语" : "只看译文", systemImage: "character.bubble").font(.system(size: 11)).foregroundStyle(Palette.muted) }.buttonStyle(.plain)
             }
             if captions.isEmpty && !model.stylePreview {
-                emptyView(icon: "captions.bubble", title: "准备好，听懂下一句话", detail: "选好声音来源和语言，点击下方“开始翻译”。\n对方的原文和译文会出现在这里。")
+                emptyCaptions
             } else {
                 MeetingCaptionList(captions: captions.isEmpty ? sampleCaptions : captions,
                                    showOriginal: model.settings.showOriginal, fontSize: model.settings.fontSize,
@@ -367,34 +411,24 @@ struct MeetingView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            SpokenMeetingStatus(playback: model.spoken) {
-                Label(model.settings.mode == .online ? "只读取播放声音，麦克风交给会议软件。" : "请将麦克风靠近发言者，识别更准确。",
-                      systemImage: "info.circle").font(.system(size: 10)).foregroundStyle(Palette.muted)
-            } openSettings: {
+            SpokenMeetingStatus(playback: model.spoken, available: model.settings.liveTranslationProvider != .soniox) {
                 model.section = "语音播报"
             }
         }
     }
-    private func emptyView(icon: String, title: String, detail: String) -> some View {
+    private var emptyCaptions: some View {
         GeometryReader { geometry in
-            let room = min(1, max(0, (geometry.size.height - 110) / 180))
-            VStack(spacing: 8 + 9 * room) {
-                Spacer(minLength: 0)
-                Image(systemName: icon).font(.system(size: 24 + 14 * room, weight: .light))
-                    .foregroundStyle(Palette.accent.opacity(0.75))
-                    .frame(width: 48 + 40 * room, height: 88 * room)
-                    .background(Palette.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 18 + 9 * room))
-                    .opacity(room)
-                Text(title).font(.system(size: 16 + 4 * room, weight: .medium)).lineLimit(1).minimumScaleFactor(0.85)
-                Text(detail).font(.system(size: 11 + room)).foregroundStyle(Palette.muted)
-                    .multilineTextAlignment(.center).lineSpacing(4)
-                    .frame(height: 40 * room).clipped().opacity(room)
+            VStack(spacing: 9) {
+                if geometry.size.height >= 115 {
+                    Image(systemName: "captions.bubble").font(.system(size: 29, weight: .light))
+                        .foregroundStyle(Palette.accent.opacity(0.65))
+                }
+                Text("等待开始翻译").font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.muted)
                 Button("预览字幕样式") { model.stylePreview = true }
                     .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Palette.accent)
-                Spacer(minLength: 0)
-            }.padding(.horizontal, 16).frame(width: geometry.size.width, height: geometry.size.height)
-        }.background(.white.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
-            .overlay(RoundedRectangle(cornerRadius: 18).stroke(Palette.line, style: StrokeStyle(lineWidth: 1, dash: [5, 5])))
+            }.frame(width: geometry.size.width, height: geometry.size.height)
+        }.background(.white.opacity(0.57), in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Palette.line, lineWidth: 0.5).allowsHitTesting(false))
     }
     private var rail: some View {
         VStack(spacing: 10 + 6 * layout.density) {
@@ -413,34 +447,17 @@ struct MeetingView: View {
                                 .foregroundStyle(Palette.muted).lineLimit(2)
                         }
                     }.buttonStyle(.plain).disabled(model.languageSelectionLocked)
-                    HStack(alignment: .bottom, spacing: 6) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            SmallLabel(title: "原文")
-                            if model.settings.liveTranslateEnabled {
-                                Text("自动检测").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.muted)
-                                    .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 3)
-                            } else {
-                                SourceLanguagePicker(model: model).labelsHidden()
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                        Image(systemName: "arrow.right").font(.system(size: 10)).foregroundStyle(Palette.muted).padding(.bottom, 5)
-                        VStack(alignment: .leading, spacing: 5) {
-                            SmallLabel(title: "译文")
-                            Picker("目标语言", selection: Binding(get: { model.settings.targetLanguage }, set: model.selectTargetLanguage)) {
-                                ForEach(MeetingLanguage.allCases, id: \.self) { Text($0.title).tag($0) }
-                            }.labelsHidden()
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.disabled(model.languageSelectionLocked)
+                    railLanguages
                     if !model.settings.liveTranslateEnabled && model.settings.language == model.settings.targetLanguage.rawValue {
                         Text("仅生成原文字幕").font(.system(size: 10)).foregroundStyle(Palette.muted)
                     }
-                    Rectangle().fill(Palette.line).frame(height: 1)
+                    Rectangle().fill(Palette.line).frame(height: 0.5)
                     HStack(spacing: 9) {
                         Image(systemName: model.settings.liveTranslateEnabled ? "waveform.badge.magnifyingglass" : model.settings.provider == .custom ? "sparkles" : "globe.asia.australia")
                             .foregroundStyle(Palette.accent).frame(width: 30, height: 30)
                             .background(Palette.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(model.settings.liveTranslateEnabled ? "Qwen3.8 LiveTranslate" : model.settings.provider.rawValue)
+                            Text(engineTitle)
                                 .font(.system(size: 12, weight: .medium)).lineLimit(1)
                             Text(engineSummary)
                                 .font(.system(size: 10)).foregroundStyle(Palette.muted).lineLimit(1)
@@ -469,28 +486,65 @@ struct MeetingView: View {
                         Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(Palette.accent)
                     }
                 }
-            }.buttonStyle(.plain)
+            }.buttonStyle(InteractiveButtonStyle(cornerRadius: 16, lift: true))
             if model.stylePreview {
                 Button("退出样式预览") { model.stylePreview = false }.buttonStyle(.plain)
                     .font(.system(size: 11)).foregroundStyle(Palette.muted)
             }
         }
     }
+
+    private var railLanguages: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .bottom, spacing: 6) {
+                VStack(alignment: .leading, spacing: 5) {
+                    SmallLabel(title: "原文")
+                    railSourceLanguage
+                }
+                Image(systemName: "arrow.right").font(.system(size: 10))
+                    .foregroundStyle(Palette.muted).padding(.bottom, 5).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    SmallLabel(title: "译文")
+                    railTargetLanguage
+                }
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) { SmallLabel(title: "原文"); railSourceLanguage }
+                HStack(spacing: 8) { SmallLabel(title: "译文"); railTargetLanguage }
+            }
+        }.controlSize(.small).disabled(model.languageSelectionLocked)
+    }
+
+    @ViewBuilder private var railSourceLanguage: some View {
+        if model.settings.liveTranslateEnabled {
+            Text("自动检测").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.muted)
+                .fixedSize().padding(.vertical, 3)
+        } else {
+            SourceLanguagePicker(model: model).labelsHidden().fixedSize()
+        }
+    }
+
+    private var railTargetLanguage: some View {
+        Picker("目标语言", selection: Binding(get: { model.settings.targetLanguage }, set: model.selectTargetLanguage)) {
+            ForEach(MeetingLanguage.allCases, id: \.self) { Text($0.title).tag($0) }
+        }.labelsHidden().fixedSize()
+    }
+
     private var controlBar: some View {
         HStack(spacing: 8 + 6 * layout.density) {
             if !layout.narrowControlBar {
                 AudioLevelMeter(presentation: model.audioLevel, running: model.isRunning, density: layout.density)
+                    .accessibilityHidden(true)
             }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(model.isReconnecting ? "正在恢复声音连接" : model.isRunning ? "正在聆听" : "准备开始会议")
-                    .font(.system(size: 12, weight: .medium)).lineLimit(1)
-                Text(model.settings.mode == .online ? "系统声音" : "麦克风收音").font(.system(size: 10)).foregroundStyle(Palette.muted).lineLimit(1)
-            }.layoutPriority(0)
-            Spacer(minLength: 4)
-            SpokenMeetingToggle(playback: model.spoken, change: model.setSpokenEnabled)
+            if model.settings.liveTranslationProvider != .soniox {
+                SpokenMeetingToggle(playback: model.spoken, change: model.setSpokenEnabled)
+            }
             Toggle("字幕悬浮窗", isOn: Binding(get: { model.floatingVisible }, set: { model.setFloating($0) }))
-                .toggleStyle(.switch).controlSize(.mini).font(.system(size: 11)).foregroundStyle(Palette.muted)
-                .fixedSize().padding(.trailing, 6)
+                .toggleStyle(.switch).controlSize(.mini).font(.system(size: 11))
+                .foregroundStyle(model.floatingVisible ? Palette.accent : Palette.muted)
+                .fixedSize().animation(.easeOut(duration: 0.18), value: model.floatingVisible)
+            VisionAssistQuickControl(model: model)
+            Spacer(minLength: 4)
             if model.pendingCount > 0 {
                 Button { model.retryPending() } label: { Image(systemName: "arrow.clockwise") }
                     .help("重试待处理内容").buttonStyle(.plain).foregroundStyle(Palette.accent)
@@ -500,15 +554,28 @@ struct MeetingView: View {
                     Image(systemName: model.isRunning ? "stop.fill" : "play.fill")
                     Text(model.isStarting ? "正在准备…" : model.isStopping ? "正在停止…" : model.isRunning ? "结束收音" : "开始翻译")
                 }.font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                    .padding(.horizontal, 20 + 4 * layout.density).padding(.vertical, 10 + 4 * layout.density)
-                    .background(model.isRunning ? Palette.ink : Palette.accent, in: RoundedRectangle(cornerRadius: 12))
-            }.buttonStyle(.plain).disabled(model.isStarting || model.isStopping || model.installingAppleLanguage || model.downloadingWhisper).keyboardShortcut(.return, modifiers: .command)
-        }.padding(12 + 6 * layout.density).background(.white, in: RoundedRectangle(cornerRadius: 17))
-            .overlay(RoundedRectangle(cornerRadius: 17).stroke(Palette.line, lineWidth: 1))
+                    .fixedSize().padding(.horizontal, 14 + 6 * layout.density).padding(.vertical, 9 + 3 * layout.density)
+            }.buttonStyle(InteractiveButtonStyle(lift: true, fill: model.isRunning ? Palette.ink : Palette.accent))
+                .animation(.easeOut(duration: 0.18), value: model.isRunning)
+                .disabled(model.isStarting || model.isStopping || model.installingAppleLanguage || model.downloadingWhisper)
+                .keyboardShortcut(.return, modifiers: .command)
+        }.padding(10 + 5 * layout.density)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Palette.line, lineWidth: 0.75).allowsHitTesting(false))
     }
+    private var engineTitle: String {
+        switch model.settings.liveTranslationProvider {
+        case .off: return model.settings.provider.rawValue
+        case .aliyun: return "Qwen3.8 LiveTranslate"
+        case .soniox: return "Soniox Real-Time"
+        }
+    }
+
     private var engineSummary: String {
-        if model.settings.liveTranslateEnabled {
-            return "云端一体化 · \(model.settings.liveTranslateRegion.shortTitle)"
+        switch model.settings.liveTranslationProvider {
+        case .aliyun: return "云端一体化 · \(model.settings.liveTranslateRegion.shortTitle)"
+        case .soniox: return "云端一体化 · Soniox"
+        case .off: break
         }
         if model.settings.recognitionEngine.isCloudStreaming {
             return "Qwen-Audio 3.1 · 在线流式"
@@ -532,7 +599,7 @@ struct AudioLevelMeter: View {
         HStack(spacing: 2+density) {
             ForEach(heights.indices, id: \.self) { index in
                 RoundedRectangle(cornerRadius: 2)
-                    .fill(running ? Palette.accent.opacity(Double(index) < presentation.value*18+1 ? 0.8 : 0.12) : Palette.line)
+                    .fill(running ? Palette.mint.opacity(Double(index) < presentation.value*18+1 ? 0.8 : 0.12) : Palette.line)
                     .frame(width: 2+density, height: CGFloat(heights[index])*(0.7+0.3*density))
             }
         }.frame(height: 24+10*density)
@@ -618,19 +685,23 @@ private enum TranslationSettingsTab: String, CaseIterable {
 }
 
 struct SettingsPanel<Content: View>: View {
-    var title: String
-    var subtitle: String
+    var title = ""
+    var subtitle = ""
     @ViewBuilder var content: Content
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            VStack(alignment: .leading, spacing: 7) {
-                Text(title).font(.system(size: 18, weight: .semibold))
-                Text(subtitle).font(.system(size: 12)).foregroundStyle(Palette.muted).lineSpacing(4)
+        SoftCard(padding: 22) {
+            VStack(alignment: .leading, spacing: 17) {
+                if !title.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(title).font(.system(size: 16, weight: .semibold))
+                        if !subtitle.isEmpty {
+                            Text(subtitle).font(.system(size: 12)).foregroundStyle(Palette.muted)
+                        }
+                    }
+                }
+                content
             }
-            content
-        }.padding(26).frame(maxWidth: .infinity, alignment: .leading)
-            .background(.white, in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Palette.line, lineWidth: 1))
+        }
     }
 }
 
@@ -649,6 +720,121 @@ struct SettingsRow<Content: View>: View {
     }
 }
 
+private struct VisionAssistToggle: View {
+    @ObservedObject var model: AppModel
+    let title: String
+
+    var body: some View {
+        let available = model.settings.visionAssistAvailable
+        let enabled = available && model.settings.visionAssistEnabled
+        Toggle(title, isOn: Binding(get: {
+            model.settings.visionAssistAvailable && model.settings.visionAssistEnabled
+        }, set: { value in
+            guard model.settings.visionAssistAvailable, !model.isStarting else { return }
+            model.setVisionAssistEnabled(value)
+        }))
+            .toggleStyle(.switch).tint(Palette.accent)
+            .foregroundStyle(enabled ? Palette.accent : Palette.muted.opacity(available ? 1 : 0.66))
+            .fixedSize().disabled(!available || model.isStarting)
+            .animation(.easeOut(duration: 0.18), value: enabled)
+    }
+}
+
+private final class VisionAssistQuickState: ObservableObject {
+    @Published var showingSettings = false
+}
+
+private struct VisionAssistQuickControl: View {
+    @ObservedObject var model: AppModel
+    @StateObject private var state = VisionAssistQuickState()
+
+    var body: some View {
+        let available = model.settings.visionAssistAvailable
+        HStack(spacing: 4) {
+            VisionAssistToggle(model: model, title: "画面辅助").controlSize(.mini)
+            Button { state.showingSettings.toggle() } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .foregroundStyle(state.showingSettings ? Palette.accent : Palette.muted)
+                    .frame(width: 26, height: 24)
+                    .background(state.showingSettings ? Palette.accent.opacity(0.10) : .clear,
+                                in: RoundedRectangle(cornerRadius: 9))
+            }
+            .buttonStyle(InteractiveButtonStyle(cornerRadius: 9))
+            .accessibilityLabel("画面辅助设置")
+            .disabled(!available)
+            .popover(isPresented: $state.showingSettings, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("画面辅助翻译（480p）").font(.system(size: 13, weight: .semibold))
+                    VisionAssistOptions(model: model)
+                }
+                .padding(16).frame(width: 388)
+                .foregroundStyle(Palette.ink).tint(Palette.accent)
+            }
+        }
+        .font(.system(size: 11)).fixedSize().contentShape(Rectangle())
+        .help(available ? "画面辅助设置" : "仅在使用阿里云 Qwen3.8 实时翻译时可用")
+        .onChange(of: available) { if !available { state.showingSettings = false } }
+    }
+}
+
+private struct VisionAssistOptions: View {
+    @ObservedObject var model: AppModel
+    private let intervals: [Double] = [1, 2, 3, 5]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Picker("灵敏度", selection: option(\.visionSensitivity)) {
+                ForEach(VisionSensitivity.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            Picker("检测方式", selection: option(\.visionTriggerMode)) {
+                ForEach(VisionTriggerMode.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            if model.settings.visionTriggerMode == .scheduled {
+                Picker("定时周期", selection: option(\.visionIntervalSeconds)) {
+                    ForEach(intervals, id: \.self) { Text("\(Int($0))秒").tag($0) }
+                }
+                .transition(.opacity)
+            }
+            if !model.visionStatusHint.isEmpty {
+                HStack(spacing: 8) {
+                    Text(model.visionStatusHint.trimmingCharacters(in: .whitespacesAndNewlines))
+                        .lineLimit(1).foregroundStyle(Palette.muted)
+                    Button("打开系统权限", action: openPermissions)
+                        .buttonStyle(.link).fixedSize()
+                }
+                .font(.system(size: 11))
+            }
+        }
+        .pickerStyle(.menu).controlSize(.regular)
+        .disabled(!model.settings.visionAssistAvailable)
+        .animation(.easeOut(duration: 0.18), value: model.settings.visionTriggerMode)
+    }
+
+    private func option<Value>(_ keyPath: WritableKeyPath<AppSettings, Value>) -> Binding<Value> {
+        Binding(get: { model.settings[keyPath: keyPath] }, set: { value in
+            guard model.settings.visionAssistAvailable else { return }
+            model.settings[keyPath: keyPath] = value
+            if model.isRunning && model.settings.visionAssistEnabled {
+                model.setVisionAssistEnabled(true)
+            } else {
+                model.settings.save()
+            }
+        })
+    }
+
+    private func openPermissions() {
+        let pane: String
+        if model.visionStatusHint.contains("键鼠") {
+            pane = AXIsProcessTrusted() ? "Privacy_ListenEvent" : "Privacy_Accessibility"
+        } else {
+            pane = "Privacy_ScreenCapture"
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
 private final class TranslationSettingsState: ObservableObject {
     @Published var tab: TranslationSettingsTab = .recognition
     @Published var showingRules = false
@@ -658,6 +844,7 @@ private final class TranslationSettingsState: ObservableObject {
 struct TranslationSettingsView: View {
     @ObservedObject var model: AppModel
     @StateObject private var form = TranslationSettingsState()
+    private let lastCloudProviderKey = "recognition.lastCloudProvider"
 
     var body: some View {
         VStack(spacing: 0) {
@@ -667,13 +854,14 @@ struct TranslationSettingsView: View {
                         Label(item.rawValue, systemImage: item.icon)
                             .font(.system(size: 12, weight: form.tab == item ? .semibold : .medium))
                             .foregroundStyle(form.tab == item ? Palette.accent : Palette.muted)
-                            .padding(.horizontal, 16).padding(.vertical, 11)
+                            .padding(.horizontal, 13).padding(.vertical, 8)
                             .background(form.tab == item ? Color.white : Color.clear, in: RoundedRectangle(cornerRadius: 9))
-                            .overlay(RoundedRectangle(cornerRadius: 9).stroke(form.tab == item ? Palette.line : .clear))
-                    }.buttonStyle(.plain)
+                            .animation(.easeOut(duration: 0.18), value: form.tab)
+                    }.buttonStyle(InteractiveButtonStyle(cornerRadius: 9))
+                        .accessibilityAddTraits(form.tab == item ? .isSelected : [])
                 }
-                Spacer(minLength: 0)
-            }.padding(5).background(Palette.sidebar.opacity(0.65), in: RoundedRectangle(cornerRadius: 13))
+            }.padding(4).background(Palette.sidebar.opacity(0.72), in: RoundedRectangle(cornerRadius: 13))
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 28).padding(.top, 20).padding(.bottom, 16)
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 16) {
@@ -695,17 +883,21 @@ struct TranslationSettingsView: View {
                 }.padding(.horizontal, 28).padding(.bottom, 24)
             }
             HStack(spacing: 12) {
-                Image(systemName: "lock.shield").foregroundStyle(Palette.muted)
-                Text("密钥保存在本机钥匙串；更改后请保存。")
-                    .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                if form.tab == .recognition || form.tab == .translation {
+                    Label("密钥存入钥匙串", systemImage: "lock.shield")
+                        .font(.system(size: 11)).foregroundStyle(Palette.muted).lineLimit(1)
+                }
                 Spacer()
                 if form.tab == .translation {
                     Button(model.checkingAPI ? "正在测试…" : "测试翻译连接") { model.testAPI() }
-                        .disabled(model.checkingAPI)
+                        .disabled(model.checkingAPI || model.settings.liveTranslateEnabled)
                 }
-                Button("保存设置") { model.saveSettings() }.buttonStyle(.borderedProminent).tint(Palette.accent)
-            }.controlSize(.large).padding(.horizontal, 28).padding(.vertical, 15)
-                .background(.white).overlay(alignment: .top) { Rectangle().fill(Palette.line).frame(height: 1) }
+                Button { model.saveSettings() } label: {
+                    Text("保存设置").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 8)
+                }.buttonStyle(InteractiveButtonStyle(lift: true, fill: Palette.accent)).disabled(model.secretsSaving)
+            }.padding(.horizontal, 28).padding(.vertical, 10)
+                .background(.ultraThinMaterial)
         }
         .tint(Palette.accent)
         .onAppear {
@@ -739,41 +931,79 @@ struct TranslationSettingsView: View {
         Text(text).font(.system(size: 11)).foregroundStyle(Palette.muted)
             .lineSpacing(4).fixedSize(horizontal: false, vertical: true)
     }
-    private var separator: some View { Rectangle().fill(Palette.line.opacity(0.8)).frame(height: 1) }
+    private var separator: some View { Rectangle().fill(Palette.line).frame(height: 0.5) }
 
     private var recognitionPanel: some View {
-        SettingsPanel(title: "把声音识别成原文", subtitle: "选择分段识别与翻译，或开启阿里云 Qwen3.8 一体化实时同传。") {
-            SettingsRow(title: "运行模式") {
-                VStack(alignment: .leading, spacing: 10) {
-                    Picker("运行模式", selection: $model.settings.liveTranslateEnabled) {
-                        Text("分段识别与翻译").tag(false)
-                        Text("阿里云 LiveTranslate 实时同传").tag(true)
-                    }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 360).disabled(model.languageSelectionLocked)
-                    if model.settings.liveTranslateEnabled {
-                        hint("使用 qwen3.8-livetranslate-flash-realtime，云端统一完成识别、翻译与可选语音合成。实际音频会实时发送给阿里云服务端。")
-                    }
-                }
+        SettingsPanel {
+            Picker("识别方式", selection: recognitionMode) {
+                Text("本地 / 单独识别").tag(false)
+                Text("云端一体化实时翻译").tag(true)
             }
-            separator
+            .pickerStyle(.segmented).controlSize(.large).labelsHidden().fixedSize()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .disabled(model.languageSelectionLocked)
+            .animation(.easeOut(duration: 0.18), value: model.settings.liveTranslateEnabled)
             if model.settings.liveTranslateEnabled {
-                liveTranslateFields
+                SettingsRow(title: "服务商") {
+                    Picker("服务商", selection: Binding(get: { model.settings.liveTranslationProvider }, set: selectCloudProvider)) {
+                        Text(LiveTranslationProvider.aliyun.title).tag(LiveTranslationProvider.aliyun)
+                        Text(LiveTranslationProvider.soniox.title).tag(LiveTranslationProvider.soniox)
+                    }.labelsHidden().pickerStyle(.menu).fixedSize().disabled(model.languageSelectionLocked)
+                }
+                liveTargetLanguage
+                if model.settings.visionAssistAvailable {
+                    aliyunLiveTranslateFields
+                    VStack(alignment: .leading, spacing: 12) {
+                        VisionAssistToggle(model: model, title: "画面辅助翻译（480p）")
+                            .font(.system(size: 13, weight: .semibold)).controlSize(.small)
+                        VisionAssistOptions(model: model)
+                    }
+                    .padding(13).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 14))
+                    aliyunVoiceFields
+                } else {
+                    sonioxFields
+                }
             } else {
                 standardRecognitionFields
             }
-        }.controlSize(.large)
+        }
     }
 
-    @ViewBuilder private var liveTranslateFields: some View {
-        SettingsRow(title: "译文语言", detail: "源语言自动检测") {
+    private var recognitionMode: Binding<Bool> {
+        Binding(get: { model.settings.liveTranslateEnabled }, set: { cloud in
+            guard !model.languageSelectionLocked, cloud != model.settings.liveTranslateEnabled else { return }
+            if cloud {
+                let saved = UserDefaults.standard.string(forKey: lastCloudProviderKey).flatMap(LiveTranslationProvider.init(rawValue:))
+                selectCloudProvider(saved == .soniox ? .soniox : .aliyun)
+            } else {
+                UserDefaults.standard.set(model.settings.liveTranslationProvider.rawValue, forKey: lastCloudProviderKey)
+                model.settings.liveTranslationProvider = .off
+            }
+        })
+    }
+
+    private func selectCloudProvider(_ provider: LiveTranslationProvider) {
+        guard !model.languageSelectionLocked, provider != .off else { return }
+        model.settings.liveTranslationProvider = provider
+        UserDefaults.standard.set(provider.rawValue, forKey: lastCloudProviderKey)
+    }
+
+    private var liveTargetLanguage: some View {
+        SettingsRow(title: "译文语言") {
             Picker("目标语言", selection: Binding(get: { model.settings.targetLanguage }, set: model.selectTargetLanguage)) {
                 ForEach(MeetingLanguage.allCases, id: \.self) { Text($0.title).tag($0) }
             }.labelsHidden().fixedSize().disabled(model.languageSelectionLocked)
         }
+    }
+
+    @ViewBuilder private var aliyunLiveTranslateFields: some View {
         SettingsRow(title: "服务地域") {
             Picker("服务地域", selection: $model.settings.liveTranslateRegion) {
                 ForEach(AliyunRegion.allCases) { region in Text(region.title).tag(region) }
             }.labelsHidden().fixedSize().disabled(model.languageSelectionLocked)
         }
+        aliyunCredentialRows(for: model.settings.liveTranslateRegion, compact: true)
         SettingsRow(title: "服务商网页") {
             VStack(alignment: .leading, spacing: 6) {
                 Link("阿里云百炼控制台（\(model.settings.liveTranslateRegion.shortTitle)） ↗", destination: model.settings.liveTranslateRegion.consoleURL)
@@ -782,9 +1012,10 @@ struct TranslationSettingsView: View {
                     .font(.system(size: 11)).foregroundStyle(Palette.accent)
             }
         }
-        aliyunCredentialRows(for: model.settings.liveTranslateRegion)
-        separator
-        SettingsRow(title: "云端语音播报", detail: "随主页面开关控制") {
+    }
+
+    private var aliyunVoiceFields: some View {
+        SettingsRow(title: "云端语音播报") {
             VStack(alignment: .leading, spacing: 10) {
                 Toggle("克隆发言人音色", isOn: $model.settings.liveTranslateVoiceClone)
                     .toggleStyle(.switch).disabled(model.languageSelectionLocked)
@@ -796,26 +1027,41 @@ struct TranslationSettingsView: View {
                         Text("Sunny").tag("Sunny")
                     }.frame(maxWidth: 220).disabled(model.languageSelectionLocked)
                 }
-                hint("主页面「耳机播报」默认关闭。关闭时仅请求文本译文，不生成付费语音；开启后请求云端语音流，仅通过所选耳机播放。")
             }
+        }
+    }
+
+    @ViewBuilder private var sonioxFields: some View {
+        SettingsRow(title: "API Key") {
+            RevealableKeyField(placeholder: "输入 Soniox API Key", text: $model.sonioxKey)
+        }
+        SettingsRow(title: "服务商网页") {
+            VStack(alignment: .leading, spacing: 6) {
+                Link("Soniox 控制台 ↗", destination: URL(string: "https://console.soniox.com")!)
+                Link("实时翻译文档 ↗", destination: URL(string: "https://docs.soniox.com/translation/stt-translation/rt-translation")!)
+            }.font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.accent)
         }
     }
 
     @ViewBuilder private var standardRecognitionFields: some View {
         SettingsRow(title: "识别引擎") {
             Picker("识别引擎", selection: $model.settings.recognitionEngine) {
-                ForEach(RecognitionEngine.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                Text("Apple 系统识别").tag(RecognitionEngine.apple)
+                Text("Whisper Turbo · 本地").tag(RecognitionEngine.whisperTurbo)
+                Text("Whisper Large V3 · 本地").tag(RecognitionEngine.whisperLarge)
+                Text("Qwen3-ASR · 本地").tag(RecognitionEngine.qwenASR)
+                Text("阿里云在线识别").tag(RecognitionEngine.qwenAudioStreaming)
             }.labelsHidden().fixedSize().frame(maxWidth: 330, alignment: .leading).disabled(model.languageSelectionLocked)
                 .onChange(of: model.settings.recognitionEngine) { model.recognitionInfo = ""; model.refreshLocalModels() }
         }
-        SettingsRow(title: "语言方向", detail: "与主页面保持同步") {
+        SettingsRow(title: "语言方向") {
             HStack(spacing: 12) {
                 SourceLanguagePicker(model: model).labelsHidden().fixedSize()
                 Image(systemName: "arrow.right").foregroundStyle(Palette.muted)
                 Picker("目标语言", selection: Binding(get: { model.settings.targetLanguage }, set: model.selectTargetLanguage)) {
                     ForEach(MeetingLanguage.allCases, id: \.self) { Text($0.title).tag($0) }
                 }.labelsHidden().fixedSize().disabled(model.languageSelectionLocked)
-            }.frame(maxWidth: 430)
+            }.frame(maxWidth: 430, alignment: .leading)
         }
         separator
         if model.settings.recognitionEngine.isCloudStreaming {
@@ -834,18 +1080,15 @@ struct TranslationSettingsView: View {
                 }
             }
             aliyunCredentialRows(for: model.settings.cloudASRRegion)
-            SettingsRow(title: "实时字幕") {
-                hint("音频实时发送给阿里云识别。稳定句尾约等 1 秒提交，连续发言约 7 秒起找停顿，约 10 秒按词切段。")
-            }
         } else if let localModel = LocalModel.find(model.settings.recognitionEngine) {
             SettingsRow(title: "本地模型") {
                 LocalModelControls(model: model, item: localModel)
             }
         } else {
-            SettingsRow(title: "隐私与语言") {
+            SettingsRow(title: "本地识别") {
                 VStack(alignment: .leading, spacing: 12) {
                     Toggle("只在本机识别语音", isOn: $model.settings.localRecognition).toggleStyle(.switch).disabled(model.languageSelectionLocked)
-                    hint("在「系统设置 → 键盘 → 听写」中管理语言。在线识别时，声音会发送给 Apple。")
+                    if !model.settings.localRecognition { hint("在线识别会把声音发送给 Apple。") }
                     HStack(spacing: 10) {
                         Button("打开系统语言设置 ↗") { model.openAppleLanguageSettings() }
                         if #available(macOS 26.0, *), model.settings.localRecognition {
@@ -863,15 +1106,12 @@ struct TranslationSettingsView: View {
         }
         if !model.settings.recognitionEngine.isCloudStreaming {
             separator
-            SettingsRow(title: "实时字幕", detail: "持续收音，按段翻译") {
-                VStack(alignment: .leading, spacing: 11) {
-                    HStack(spacing: 8) {
-                        Text("Silero 人声检测").font(.system(size: 12, weight: .medium))
-                        Text("本机运行").font(.system(size: 10)).foregroundStyle(Palette.mint)
-                    }
-                    hint("临时原文每 4 秒尝试更新；句尾明确停顿约 0.7 秒提交，其他约 1.5 秒。连续发言约 7 秒起寻找停顿，最长约 10 秒切段。")
-                    Button { form.showingRules.toggle() } label: { Label("查看识别与音频保护说明", systemImage: "info.circle") }
+            SettingsRow(title: "人声检测") {
+                HStack(spacing: 8) {
+                    Text("Silero · 本机").font(.system(size: 12)).foregroundStyle(Palette.muted)
+                    Button { form.showingRules.toggle() } label: { Image(systemName: "info.circle") }
                         .buttonStyle(.plain).foregroundStyle(Palette.accent).font(.system(size: 11))
+                        .help("识别与音频保护").accessibilityLabel("识别与音频保护")
                         .popover(isPresented: $form.showingRules) {
                             VStack(alignment: .leading, spacing: 13) {
                                 Text("识别与音频保护").font(.system(size: 15, weight: .semibold))
@@ -887,31 +1127,34 @@ struct TranslationSettingsView: View {
         }
     }
 
-    @ViewBuilder private func aliyunCredentialRows(for region: AliyunRegion) -> some View {
-        SettingsRow(title: "阿里云 Key", detail: "\(region.shortTitle) · 钥匙串保存") {
+    @ViewBuilder private func aliyunCredentialRows(for region: AliyunRegion, compact: Bool = false) -> some View {
+        SettingsRow(title: "阿里云 Key", detail: compact ? "" : "\(region.shortTitle) · 钥匙串保存") {
             RevealableKeyField(placeholder: "DashScope \(region.shortTitle) API Key",
                                text: region == .beijing ? $model.aliyunBeijingKey : $model.aliyunSingaporeKey)
         }
         SettingsRow(title: "Workspace ID", detail: "可选") {
             VStack(alignment: .leading, spacing: 6) {
-                TextField("留空使用默认域名，填写则走专属工作空间域名",
+                TextField("输入 Workspace ID",
                           text: region == .beijing ? $model.settings.aliyunBeijingWorkspaceID : $model.settings.aliyunSingaporeWorkspaceID)
                     .textFieldStyle(.roundedBorder).disabled(model.languageSelectionLocked)
-                hint("同一地域的实时识别和实时同传共用这份配置。")
+                if !compact { hint("同一地域的实时识别和实时同传共用这份配置。") }
             }
         }
     }
 
     private var translationPanel: some View {
-        SettingsPanel(title: "选择文字翻译服务", subtitle: "只发送确认后的原文。语音识别与翻译接口分别设置，会议助手使用独立接口。") {
+        SettingsPanel(title: "文字翻译") {
             if model.settings.liveTranslateEnabled {
-                HStack(spacing: 8) {
-                    Image(systemName: "info.circle").foregroundStyle(Palette.accent)
-                    Text("当前已启用阿里云 LiveTranslate 实时同传，云端已接管翻译与语音；以下设置仅在切回分段模式后生效。")
-                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 10))
+                hint("文字翻译接口已停用")
             }
+            translationFields
+                .disabled(model.settings.liveTranslateEnabled)
+                .opacity(model.settings.liveTranslateEnabled ? 0.5 : 1)
+        }.controlSize(.large)
+    }
+
+    private var translationFields: some View {
+        VStack(alignment: .leading, spacing: 16) {
             SettingsRow(title: model.settings.useTwoStageTranslation ? "完整句翻译" : "翻译服务") {
                 Picker("翻译服务", selection: $model.settings.provider) {
                     ForEach(TranslationProvider.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -923,7 +1166,7 @@ struct TranslationSettingsView: View {
             SettingsRow(title: "双层翻译", detail: "先出预译，整句再精翻") {
                 VStack(alignment: .leading, spacing: 12) {
                     Toggle("分别选择预翻译与完整句模型", isOn: $model.settings.useTwoStageTranslation).toggleStyle(.switch)
-                    hint("半句先用预翻译模型快速显示；完整句合并确认后，再用上方完整句模型精翻并原地更新。开启耳机播报时会等完整句完成后朗读。")
+                    if model.settings.useTwoStageTranslation { hint("耳机只播报完整句。") }
                 }
             }
             if model.settings.useTwoStageTranslation {
@@ -959,7 +1202,7 @@ struct TranslationSettingsView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Button(model.checkingPreTranslateAPI ? "正在测试…" : "测试预翻译连接") { model.testPreTranslateAPI() }
                             .disabled(model.checkingPreTranslateAPI)
-                        if !model.preTranslateAPIResult.isEmpty {
+                        if !model.settings.liveTranslateEnabled && !model.preTranslateAPIResult.isEmpty {
                             Text(model.preTranslateAPIResult).font(.system(size: 11)).foregroundStyle(Palette.accent).textSelection(.enabled)
                         }
                     }
@@ -977,10 +1220,10 @@ struct TranslationSettingsView: View {
                     }
                 }
             }
-            if !model.apiResult.isEmpty {
+            if !model.settings.liveTranslateEnabled && !model.apiResult.isEmpty {
                 Text(model.apiResult).font(.system(size: 12)).foregroundStyle(Palette.accent).textSelection(.enabled)
             }
-        }.controlSize(.large)
+        }
     }
 
     @ViewBuilder private var providerFields: some View {
@@ -1023,7 +1266,7 @@ struct TranslationSettingsView: View {
     }
 
     private var terminologyPanel: some View {
-        SettingsPanel(title: "专业词汇，结合上下文理解", subtitle: "内置多语言专业词库，也支持导入自己的词条。") {
+        SettingsPanel(title: "术语与语境") {
             SettingsRow(title: "常用领域", detail: "开始收音时默认勾选") {
                 MeetingDomainGrid(domains: model.terminologyDomainIDs, selection: Binding(get: { model.settings.terminologyDomains }, set: model.rememberMeetingDomains))
                     .disabled(model.languageSelectionLocked)
@@ -1032,20 +1275,18 @@ struct TranslationSettingsView: View {
             SettingsRow(title: "专业术语") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("启用本地术语检索", isOn: $model.settings.useTerminology).toggleStyle(.switch)
-                    hint("提供相关专业词汇，帮助统一译法。")
                 }
             }
             SettingsRow(title: "会议语境") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("参考最近 60 秒的术语语境", isOn: $model.settings.useTerminologyMemory).toggleStyle(.switch).disabled(!model.settings.useTerminology)
-                    hint("结合前文，理解术语和指代。")
                 }
             }
             separator
             SettingsRow(title: "本地词库", detail: "用户自定义优先") {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 7) {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.mint)
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.accent)
                         Text(model.terminologyLoading ? "正在加载…" : "当前可用 \(model.terminologyCount.formatted()) 条").font(.system(size: 12, weight: .medium))
                     }
                     hint(model.terminologySourceInfo)
@@ -1065,7 +1306,7 @@ struct TranslationSettingsView: View {
     }
 
     private var displayPanel: some View {
-        SettingsPanel(title: "让字幕更容易阅读", subtitle: "调整主页面与桌面悬浮字幕的阅读体验。手机字幕可在「手机字幕」中连接。") {
+        SettingsPanel(title: "字幕显示") {
             SettingsRow(title: "字幕字号") {
                 HStack(spacing: 14) {
                     Text("小").font(.system(size: 11)).foregroundStyle(Palette.muted)
@@ -1190,35 +1431,207 @@ struct PhoneSettingsView: View {
     }
 }
 
+private final class HistoryViewState: ObservableObject {
+    @Published var expandedSessionID: UUID? = nil
+    @Published var visibleLimit = 100
+    @Published var pendingDelete: MeetingSessionSummary? = nil
+
+    func toggle(_ id: UUID) {
+        if expandedSessionID == id {
+            expandedSessionID = nil
+        } else {
+            expandedSessionID = id
+            visibleLimit = 100
+        }
+    }
+}
+
 struct HistoryView: View {
     @ObservedObject var model: AppModel
+    @StateObject private var state = HistoryViewState()
+    @Environment(\.workspaceLayout) private var layout
+
     var body: some View {
-        let records = model.visibleJobs.filter { $0.stage != .done || !$0.original.isEmpty }
-        VStack(alignment: .leading, spacing: 20) {
-            HStack {
-                Text("共 \(model.visibleJobs.filter { !$0.original.isEmpty }.count) 段对话 · \(model.pendingCount) 段待处理").foregroundStyle(Palette.muted)
+        let sessions = model.meetingSessions
+        let totalSegments = sessions.reduce(0) { $0 + $1.count }
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Text("共 \(sessions.count) 场会议")
+                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.ink)
+                    Text("·").foregroundStyle(Palette.muted)
+                    Text("\(totalSegments) 段对话")
+                        .font(.system(size: 12)).foregroundStyle(Palette.muted)
+                    if model.pendingCount > 0 {
+                        Text("\(model.pendingCount) 段待处理")
+                            .font(.system(size: 11, weight: .medium)).foregroundStyle(.orange)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.10), in: Capsule())
+                    }
+                }
                 Spacer()
-                Button("重试待处理") { model.retryPending() }.disabled(model.pendingCount == 0)
-                RecordActions(model: model)
-                Button { model.openDataFolder() } label: { Image(systemName: "folder") }.help("打开本机数据文件夹")
+                if model.pendingCount > 0 {
+                    Button("重试待处理") { model.retryPending() }.font(.system(size: 11))
+                }
+                RecordActions(model: model, historyMode: true)
+                Button { model.openDataFolder() } label: { Image(systemName: "folder") }
+                    .buttonStyle(.plain).foregroundStyle(Palette.muted).help("打开本机数据文件夹")
             }
             if !model.notice.isEmpty { NoticeBar(text: model.notice) { model.notice = "" } }
-            ScrollView {
-                LazyVStack(spacing: 13) {
-                    ForEach(records.suffix(300).reversed()) { job in
-                        SoftCard(padding: 18) {
-                            VStack(alignment: .leading, spacing: 9) {
-                                HStack { Text(job.created.formatted(date: .abbreviated, time: .standard)); Spacer(); Text(job.stage == .done ? "已完成" : job.stage == .blocked ? "需检查设置" : job.stage == .recognize ? "待识别" : "待翻译") }.font(.system(size: 10)).foregroundStyle(Palette.muted)
-                                if !job.original.isEmpty { Text(job.original).foregroundStyle(Palette.muted).textSelection(.enabled) }
-                                if !job.translated.isEmpty { Text(job.translated).font(.system(size: 16)).textSelection(.enabled) }
-                                if !job.error.isEmpty { Text(job.error).font(.system(size: 11)).foregroundStyle(.orange).textSelection(.enabled) }
-                            }
-                        }.contextMenu { Button("删除这条记录") { model.removeRecords([job.id]) } }
-                    }
-                    if records.isEmpty { Text("还没有会议记录，开始一场会议后会自动保存。").foregroundStyle(Palette.muted).padding(80) }
+            if sessions.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "text.book.closed").font(.system(size: 32, weight: .light))
+                        .foregroundStyle(Palette.accent.opacity(0.65))
+                    Text("还没有会议记录").font(.system(size: 15, weight: .medium))
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        ForEach(sessions) { session in
+                            sessionCard(session)
+                        }
+                    }.padding(.bottom, 8)
                 }
             }
-            Text("显示最近 300 段；导出包含全部未清除的记录。").font(.system(size: 10)).foregroundStyle(Palette.muted)
-        }.padding(28)
+        }.padding(layout.padding + 6)
+            .alert("永久删除这场会议记录？", isPresented: Binding(
+                get: { state.pendingDelete != nil },
+                set: { if !$0 { state.pendingDelete = nil } }
+            ), presenting: state.pendingDelete) { target in
+                Button("取消", role: .cancel) { state.pendingDelete = nil }
+                Button("永久删除（\(target.count) 段）", role: .destructive) {
+                    if state.expandedSessionID == target.id { state.expandedSessionID = nil }
+                    model.removeSession(target.id)
+                    state.pendingDelete = nil
+                }
+            } message: { target in
+                Text("将永久删除 \(MeetingSessionSummary.formatRange(start: target.startedAt, end: target.endedAt, ongoing: target.isOngoing)) 的全部 \(target.count) 段记录及对应音频，删除后无法撤销。")
+            }
+    }
+
+    private func sessionCard(_ session: MeetingSessionSummary) -> some View {
+        let isExpanded = state.expandedSessionID == session.id
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Button { state.toggle(session.id) } label: {
+                    sessionHeading(session, isExpanded: isExpanded)
+                }.buttonStyle(InteractiveButtonStyle())
+                    .accessibilityHint(isExpanded ? "收起会议明细" : "展开会议明细")
+
+                Button { model.exportSession(session.id) } label: {
+                    Label("导出", systemImage: "square.and.arrow.up")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Palette.accent)
+                        .padding(.horizontal, 9).frame(height: 28)
+                        .background(Palette.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+                }.buttonStyle(InteractiveButtonStyle(cornerRadius: 9)).help("导出 TXT")
+                Button { state.pendingDelete = session } label: {
+                    Image(systemName: "trash").font(.system(size: 12))
+                        .foregroundStyle(Palette.muted).frame(width: 28, height: 28)
+                }.buttonStyle(InteractiveButtonStyle(cornerRadius: 9))
+                    .help("删除本场记录").accessibilityLabel("删除本场记录")
+            }.padding(10)
+
+            if isExpanded {
+                expandedSessionContent(session.id).transition(.opacity)
+            }
+        }
+        .background(.white.opacity(0.94), in: RoundedRectangle(cornerRadius: 15))
+        .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(isExpanded ? Palette.accent.opacity(0.23) : Palette.line, lineWidth: 0.75).allowsHitTesting(false))
+        .shadow(color: Palette.ink.opacity(0.04), radius: 13, y: 4)
+        .animation(.easeOut(duration: 0.18), value: isExpanded)
+    }
+
+    private func sessionHeading(_ session: MeetingSessionSummary, isExpanded: Bool) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.muted)
+                .rotationEffect(.degrees(isExpanded ? 90 : 0)).frame(width: 17)
+            Image(systemName: session.isOngoing ? "waveform" : "clock")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(session.isOngoing ? Palette.mint : Palette.accent)
+                .frame(width: 32, height: 32)
+                .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 9))
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(MeetingSessionSummary.formatRange(start: session.startedAt, end: session.endedAt, ongoing: session.isOngoing))
+                        .font(.system(size: 13, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(Palette.ink)
+                        .lineLimit(1).layoutPriority(1)
+                    Label(MeetingSessionSummary.formatDuration(session.duration), systemImage: "timer")
+                        .font(.system(size: 10, weight: .medium))
+                        .monospacedDigit().foregroundStyle(Palette.muted).fixedSize()
+                    Text("\(session.count) 段")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Palette.muted)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Palette.canvas, in: Capsule()).fixedSize()
+                    if session.pendingCount > 0 {
+                        Text("\(session.pendingCount) 待处理")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.10), in: Capsule()).fixedSize()
+                    }
+                }
+                if !session.preview.isEmpty {
+                    Text(session.preview)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Palette.muted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            Spacer(minLength: 4)
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 3)
+    }
+
+    @ViewBuilder
+    private func expandedSessionContent(_ sessionID: UUID) -> some View {
+        let allJobs = model.jobsForSession(sessionID)
+        let shownJobs = Array(allJobs.prefix(state.visibleLimit))
+        let remaining = allJobs.count - shownJobs.count
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(shownJobs) { job in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(job.created.formatted(date: .omitted, time: .standard))
+                            .font(.system(size: 10)).monospacedDigit().foregroundStyle(Palette.muted)
+                        Spacer()
+                        if job.stage != .done {
+                            Text(job.stage == .blocked ? "需检查设置" : job.stage == .recognize ? "待识别" : "待翻译")
+                                .font(.system(size: 10)).foregroundStyle(.orange)
+                        }
+                    }
+                    if !job.original.isEmpty {
+                        Text(job.original).font(.system(size: 12)).foregroundStyle(Palette.muted).textSelection(.enabled)
+                    }
+                    if !job.translated.isEmpty {
+                        Text(job.translated).font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.ink).textSelection(.enabled)
+                    }
+                    if !job.error.isEmpty {
+                        Text(job.error).font(.system(size: 11)).foregroundStyle(.orange).textSelection(.enabled)
+                    }
+                }
+                .padding(.horizontal, 13).padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Palette.canvas.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
+                .contextMenu {
+                    Button("永久删除这条记录") { model.permanentlyDeleteRecords([job.id]) }
+                }
+            }
+            if remaining > 0 {
+                Button("加载更多（\(remaining) 段）") {
+                    state.visibleLimit += 100
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Palette.accent)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 6)
+            }
+        }
+        .padding(.horizontal, 14).padding(.bottom, 12)
     }
 }

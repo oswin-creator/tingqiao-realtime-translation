@@ -15,16 +15,17 @@ struct SpokenMeetingToggle: View {
         .font(.system(size: 11))
         .foregroundStyle(playback.enabled ? Palette.accent : Palette.muted)
         .fixedSize()
+        .animation(.easeOut(duration: 0.18), value: playback.enabled)
     }
 }
 
-struct SpokenMeetingStatus<Idle: View>: View {
+struct SpokenMeetingStatus: View {
     @ObservedObject var playback: SpokenPlayback
-    @ViewBuilder var idle: Idle
+    var available = true
     let openSettings: () -> Void
 
     var body: some View {
-        if playback.enabled {
+        if available && playback.enabled {
             HStack(spacing: 9) {
                 Label(playback.status, systemImage: "headphones").lineLimit(1)
                 Spacer(minLength: 4)
@@ -40,8 +41,6 @@ struct SpokenMeetingStatus<Idle: View>: View {
                 }
                 Button("播报设置", action: openSettings).foregroundStyle(Palette.accent)
             }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Palette.muted)
-        } else {
-            HStack { idle; Spacer(minLength: 0) }
         }
     }
 }
@@ -161,7 +160,7 @@ struct SpokenSettingsView: View {
                         .help("刷新耳机列表")
                 }
             }
-            if model.settings.liveTranslateEnabled {
+            if model.settings.liveTranslationProvider == .aliyun {
                 Text("实时同传模式下，云端语音流会共用这里的耳机输出与播报音量；上方本机模型仅在分段模式下生效。")
                     .font(.system(size: 11)).foregroundStyle(Palette.muted)
             }

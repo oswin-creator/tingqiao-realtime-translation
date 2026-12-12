@@ -9,7 +9,15 @@ final class AudioLevelPresentation: ObservableObject {
 
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var settings = AppSettings.load()
+    @Published var settings = AppSettings.load() {
+        didSet {
+            if oldValue.liveTranslationProvider != settings.liveTranslationProvider && settings.liveTranslationProvider != .aliyun {
+                stopVisionAssist()
+            }
+        }
+    }
+    @Published var visionStatusHint = ""
+    private let screenVisionMonitor = ScreenVisionMonitor()
     @Published var jobs: [AudioJob] = []
     @Published var isRunning = false
     @Published var isStarting = false
@@ -53,6 +61,7 @@ final class AppModel: ObservableObject {
     @Published var googleKey = ""
     @Published var aliyunBeijingKey = ""
     @Published var aliyunSingaporeKey = ""
+    @Published var sonioxKey = ""
     @Published var section = "会议翻译"
     @Published private(set) var walkthroughStep: WalkthroughStep?
     @Published var stylePreview = CommandLine.arguments.contains("--ui-preview")
@@ -98,18 +107,26 @@ final class AppModel: ObservableObject {
     private var pipelineGeneration = 0
     private var pipelineRecovery: Task<Void, Never>?
     @Published var secretsLoading = false
+    @Published private(set) var secretsSaving = false
     @Published var keychainNeedsAccess = false
     private var customKeyLoaded = false
     private var preTranslateCustomKeyLoaded = false
     private var googleKeyLoaded = false
     private var aliyunBeijingKeyLoaded = false
     private var aliyunSingaporeKeyLoaded = false
+    private var sonioxKeyLoaded = false
     @Published var isClearing = false
     @Published var floatingFollowsLatest = true
     @Published var mainFollowsLatest = true
     static let captionPageSize = 200
     @Published var mainCaptionLimit = captionPageSize
     @Published var floatingCaptionLimit = captionPageSize
+    @Published var mainDisplayClearedAt: Date? = {
+        let ts = UserDefaults.standard.double(forKey: "mainDisplayClearedAt")
+        return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+    }()
+    @Published var canUndoClearMainDisplay = false
+    private var previousMainDisplayClearedAt: Date? = nil
     private var pendingLiveDraft: (id: UUID, date: Date, original: String, translated: String, epoch: UUID)?
     private var liveDraftFlushTask: Task<Void, Never>?
     private var lastLiveDraftPublishedAt: TimeInterval = 0
@@ -121,7 +138,8 @@ final class AppModel: ObservableObject {
     private var diagnostics: Diagnostics?
     private let speech = SpeechRecognition()
     private var capture: AudioCapture?
-    private var liveTranslateClient: LiveTranslateClient?
+    private var liveTranslateClient: (any LiveTranslationStreaming)?
+    private var liveTranslationStartupFailure: String?
     private var cloudASRClient: CloudASRClient?
     private var pcmStreamContinuation: AsyncStream<Data>.Continuation?
     private var pcmSenderTask: Task<Void, Never>?
@@ -139,6 +157,7 @@ final class AppModel: ObservableObject {
     private var captureSettings: AppSettings?
     private var terminologyService: TerminologyService?
     private var sessionID = UUID()
+    private var sessionMetas: [UUID: MeetingSessionMeta] = [:]
     private var sleepActivity: NSObjectProtocol?
     private var storageHealthy = true
     private var speechAuthorized = false
@@ -190,31 +209,83 @@ final class AppModel: ObservableObject {
         walkthroughStep = nil
         UserDefaults.standard.set(true, forKey: "walkthrough.completed.v1")
     }
-    var allCaptions: [Caption] {
-        var result = jobs.filter { $0.deletedAt == nil }.compactMap { job -> Caption? in
-            if !job.original.isEmpty { return Caption(isProvisional: job.isProvisional, id: job.id, date: job.created, original: job.original, translated: job.translated) }
-            guard job.stage == .recognize || job.stage == .blocked else { return nil }
-            let preview = job.previewText ?? ""
-            let cleanPreview = RepeatedText.containsRun(preview) ? "" : preview
-            let status: String? = job.stage == .blocked ? "这一段识别失败 · 音频已保留"
-                : job.recognitionFailures > 0 ? (job.recognitionSuspected == true ? "正在复核识别…" : "正在重新识别…") : nil
-            guard !cleanPreview.isEmpty || status != nil else { return nil }
-            return Caption(isDraft: true, id: job.id, date: job.created, original: cleanPreview, translated: "", recognitionStatus: status)
+    private func captionFromJob(_ job: AudioJob) -> Caption? {
+        guard job.deletedAt == nil else { return nil }
+        if !job.original.isEmpty {
+            return Caption(isProvisional: job.isProvisional, id: job.id, date: job.created, original: job.original, translated: job.translated)
         }
+        guard job.stage == .recognize || job.stage == .blocked else { return nil }
+        let preview = job.previewText ?? ""
+        let cleanPreview = RepeatedText.containsRun(preview) ? "" : preview
+        let status: String? = job.stage == .blocked ? "这一段识别失败 · 音频已保留"
+            : job.recognitionFailures > 0 ? (job.recognitionSuspected == true ? "正在复核识别…" : "正在重新识别…") : nil
+        guard !cleanPreview.isEmpty || status != nil else { return nil }
+        return Caption(isDraft: true, id: job.id, date: job.created, original: cleanPreview, translated: "", recognitionStatus: status)
+    }
+    private func isVisibleOnMainDisplay(_ job: AudioJob) -> Bool {
+        guard job.deletedAt == nil else { return false }
+        if let cutoff = mainDisplayClearedAt, job.created <= cutoff { return false }
+        return true
+    }
+    var hasVisibleJobs: Bool {
+        jobs.contains { $0.deletedAt == nil }
+    }
+    var hasAnyMainCaptions: Bool {
+        if draftCaption != nil { return true }
+        return jobs.reversed().contains { isVisibleOnMainDisplay($0) && captionFromJob($0) != nil }
+    }
+    var hasAnyCaptions: Bool {
+        if draftCaption != nil { return true }
+        return jobs.reversed().contains { captionFromJob($0) != nil }
+    }
+    var allCaptions: [Caption] {
+        var result = jobs.compactMap(captionFromJob)
         if let draftCaption, !result.contains(where: { $0.id == draftCaption.id }) { result.append(draftCaption) }
         return result
     }
+    private func recentCaptions(limit: Int, respectMainCutoff: Bool = true) -> (items: [Caption], hasMore: Bool) {
+        let cap = max(1, limit)
+        var reversed: [Caption] = []
+        reversed.reserveCapacity(min(cap, jobs.count + 1))
+        var hasMore = false
+        let draftID = draftCaption?.id
+        var seenDraftID = false
+        if let draftCaption {
+            reversed.append(draftCaption)
+        }
+        for job in jobs.reversed() {
+            if respectMainCutoff, let cutoff = mainDisplayClearedAt, job.created <= cutoff { break }
+            guard let caption = captionFromJob(job) else { continue }
+            if let draftID, caption.id == draftID {
+                seenDraftID = true
+                // Replace the appended draft with the committed job version in place
+                if let idx = reversed.firstIndex(where: { $0.id == draftID }) {
+                    reversed[idx] = caption
+                }
+                continue
+            }
+            if reversed.count < cap {
+                reversed.append(caption)
+            } else {
+                hasMore = true
+                break
+            }
+        }
+        _ = seenDraftID
+        reversed.reverse()
+        return (reversed, hasMore)
+    }
     var captions: [Caption] {
-        Array(allCaptions.suffix(mainCaptionLimit))
+        recentCaptions(limit: mainCaptionLimit).items
     }
     var floatingCaptions: [Caption] {
-        Array(allCaptions.suffix(floatingCaptionLimit))
+        recentCaptions(limit: floatingCaptionLimit).items
     }
     var hasMoreMainCaptions: Bool {
-        allCaptions.count > mainCaptionLimit
+        recentCaptions(limit: mainCaptionLimit).hasMore
     }
     var hasMoreFloatingCaptions: Bool {
-        allCaptions.count > floatingCaptionLimit
+        recentCaptions(limit: floatingCaptionLimit).hasMore
     }
     func loadMoreMainCaptions() {
         let total = allCaptions.count
@@ -234,7 +305,8 @@ final class AppModel: ObservableObject {
         if isRunning {
             let configuration = captureSettings ?? settings
             if configuration.liveTranslateEnabled {
-                return "正在实时同传 · 自动识别 → \(configuration.targetLanguage.title)（\(configuration.liveTranslateRegion.shortTitle)）"
+                let service = configuration.liveTranslationProvider == .soniox ? "Soniox" : configuration.liveTranslateRegion.shortTitle
+                return "正在实时同传 · 自动识别 → \(configuration.targetLanguage.title)（\(service)）"
             }
             return "正在收音 · \(MeetingLanguage.sourceName(configuration.language)) → \(configuration.targetLanguage.title)"
         }
@@ -256,6 +328,7 @@ final class AppModel: ObservableObject {
             }
             terminologyService = TerminologyService(root: storage.root)
             jobs = try storage.load()
+            loadSessionMetas(from: storage.root)
             for url in try storage.recoverOrphanAudio(known: jobs) {
                 let date = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
                 jobs.append(AudioJob(id: UUID(), sessionID: UUID(), created: date, audioFile: url.lastPathComponent, language: settings.language, localRecognition: settings.localRecognition, targetLanguage: settings.targetLanguage))
@@ -308,24 +381,31 @@ final class AppModel: ObservableObject {
     }
 
     func saveSettings() {
+        guard !secretsSaving else { return }
         guard !secretsLoading else { notice = "请先处理正在等待的 macOS 钥匙串提示，再保存密钥。"; return }
         settings.save()
-        do {
-            // A denied read must never turn an empty field into deletion of a saved key.
-            if customKeyLoaded || !customKey.isEmpty { try SecretStore.write(customKey, account: "custom-api"); customKeyLoaded = true }
-            if preTranslateCustomKeyLoaded || !preTranslateCustomKey.isEmpty { try SecretStore.write(preTranslateCustomKey, account: "pretranslate-custom-api"); preTranslateCustomKeyLoaded = true }
-            if googleKeyLoaded || !googleKey.isEmpty { try SecretStore.write(googleKey, account: "google-cloud"); googleKeyLoaded = true }
-            if aliyunBeijingKeyLoaded || !aliyunBeijingKey.isEmpty {
-                try SecretStore.write(aliyunBeijingKey, account: AliyunRegion.beijing.keychainAccount)
-                aliyunBeijingKeyLoaded = true
-            }
-            if aliyunSingaporeKeyLoaded || !aliyunSingaporeKey.isEmpty {
-                try SecretStore.write(aliyunSingaporeKey, account: AliyunRegion.singapore.keychainAccount)
-                aliyunSingaporeKeyLoaded = true
-            }
-            notice = "设置已保存，API 密钥存放在 macOS 钥匙串中。"
-            retryTranslations()
-        } catch { notice = error.localizedDescription }
+        let keys: [(String, String, ReferenceWritableKeyPath<AppModel, Bool>)] = [
+            ("custom-api", customKey, \.customKeyLoaded),
+            ("pretranslate-custom-api", preTranslateCustomKey, \.preTranslateCustomKeyLoaded),
+            ("google-cloud", googleKey, \.googleKeyLoaded),
+            (AliyunRegion.beijing.keychainAccount, aliyunBeijingKey, \.aliyunBeijingKeyLoaded),
+            (AliyunRegion.singapore.keychainAccount, aliyunSingaporeKey, \.aliyunSingaporeKeyLoaded),
+            ("soniox-api", sonioxKey, \.sonioxKeyLoaded)
+        ]
+        secretsSaving = true
+        Task {
+            defer { secretsSaving = false }
+            do {
+                for (account, key, loaded) in keys where self[keyPath: loaded] || !key.isEmpty {
+                    try await Task.detached(priority: .userInitiated) {
+                        try SecretStore.write(key, account: account)
+                    }.value
+                    self[keyPath: loaded] = true
+                }
+                notice = "设置已保存，API 密钥存放在 macOS 钥匙串中。"
+                retryTranslations()
+            } catch { notice = error.localizedDescription }
+        }
     }
     var providerKeyReady: Bool {
         switch settings.provider {
@@ -342,7 +422,8 @@ final class AppModel: ObservableObject {
         }
     }
     func loadSecrets() {
-        guard !CommandLine.arguments.contains("--ui-preview"), !CommandLine.arguments.contains("--connection-check"), !secretsLoading else { return }
+        guard !CommandLine.arguments.contains("--ui-preview"), !CommandLine.arguments.contains("--connection-check"),
+              !secretsLoading, !secretsSaving else { return }
         secretsLoading = true
         Task {
             // System keychain authorization can wait for the user. Keep the window responsive.
@@ -352,7 +433,8 @@ final class AppModel: ObservableObject {
                     Result { try SecretStore.read("google-cloud") },
                     Result { try SecretStore.read(AliyunRegion.beijing.keychainAccount) },
                     Result { try SecretStore.read(AliyunRegion.singapore.keychainAccount) },
-                    Result { try SecretStore.read("pretranslate-custom-api") }
+                    Result { try SecretStore.read("pretranslate-custom-api") },
+                    Result { try SecretStore.read("soniox-api") }
                 )
             }.value
             var errors: [String] = []
@@ -374,6 +456,10 @@ final class AppModel: ObservableObject {
             }
             switch results.4 {
             case .success(let value): if preTranslateCustomKey.isEmpty { preTranslateCustomKey = value }; preTranslateCustomKeyLoaded = true
+            case .failure(let error): errors.append(error.localizedDescription)
+            }
+            switch results.5 {
+            case .success(let value): if sonioxKey.isEmpty { sonioxKey = value }; sonioxKeyLoaded = true
             case .failure(let error): errors.append(error.localizedDescription)
             }
             secretsLoading = false; keychainNeedsAccess = !errors.isEmpty
@@ -409,16 +495,23 @@ final class AppModel: ObservableObject {
     private func beginCapture() {
         guard !CommandLine.arguments.contains("--connection-check") else { notice = "连接检查模式仅显示测试字幕，不开启收音。请正常重开听桥后使用会议翻译。"; return }
         guard !languageSelectionLocked, storageHealthy, let store else { return }
+        let liveProvider = settings.liveTranslationProvider
         let useLiveTranslate = settings.liveTranslateEnabled
         let useCloudASR = !useLiveTranslate && settings.recognitionEngine.isCloudStreaming
         let asrRegion = settings.cloudASRRegion
         let needsTranslation = !useLiveTranslate && settings.language != settings.targetLanguage.rawValue
-        if useLiveTranslate {
+        switch liveProvider {
+        case .aliyun:
             guard aliyunKeyReady(for: settings.liveTranslateRegion) else {
                 notice = "请先处理 macOS 钥匙串提示，或到「翻译设置」填写阿里云\(settings.liveTranslateRegion.shortTitle) API Key。"
                 return
             }
-        } else {
+        case .soniox:
+            guard sonioxKeyLoaded || !sonioxKey.isEmpty else {
+                notice = "请先读取钥匙串，或到「翻译设置」填写 Soniox API Key。"
+                return
+            }
+        case .off:
             if useCloudASR {
                 guard aliyunKeyReady(for: asrRegion) else {
                     notice = "请先处理 macOS 钥匙串提示，或到「翻译设置」填写阿里云\(asrRegion.shortTitle) API Key。"
@@ -428,37 +521,49 @@ final class AppModel: ObservableObject {
             guard !needsTranslation || providerKeyReady else { notice = "请先处理 macOS 钥匙串提示，以读取已保存的翻译密钥；也可在翻译设置中重新读取。"; return }
         }
         isStarting = true; notice = ""; settings.save()
+        liveTranslationStartupFailure = nil
         diagnostics?.record(.captureStart, code: settings.mode == .inPerson ? 0 : 1)
         Task { [self] in
             do {
                 if let space = try? store.root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage, space < 250_000_000 { throw BridgeError("可用磁盘空间不足 250 MB，请先清理空间。", retryable: false) }
                 if useLiveTranslate {
-                    let region = settings.liveTranslateRegion
-                    let key = aliyunKey(for: region)
-                    let config = LiveTranslateConfig(
-                        region: region,
-                        workspaceID: settings.aliyunWorkspaceID(for: region),
-                        targetLanguage: settings.targetLanguage,
-                        audioEnabled: spoken.enabled,
-                        voice: settings.liveTranslateVoice,
-                        voiceClone: settings.liveTranslateVoiceClone
-                    )
-                    _ = try LiveTranslateProtocol.makeRequest(config: config, apiKey: key)
-                    sessionID = UUID(); captureEpoch = UUID(); captureSettings = settings
-                    spoken.setExternalAudioMode(true)
-                    spokenOrder.removeAll()
-                    let initialAudioEpoch = spoken.externalEpoch
-                    let currentEpoch = captureEpoch
                     let activeSettings = settings
-                    let client = makeLiveTranslateClient(config: config, apiKey: key,
-                                                         initialAudioEpoch: initialAudioEpoch,
+                    sessionID = UUID(); captureEpoch = UUID(); captureSettings = activeSettings
+                    spoken.setExternalAudioMode(liveProvider == .aliyun)
+                    spokenOrder.removeAll()
+                    let currentEpoch = captureEpoch
+                    let client: any LiveTranslationStreaming
+                    if liveProvider == .soniox {
+                        let key = sonioxKey
+                        _ = try SonioxRealtimeProtocol.makeRequest(apiKey: key)
+                        let terms = activeSettings.useTerminology
+                            ? await terminologyService?.realtimeTerms(selectedDomains: Set(activeSettings.terminologyDomains)) ?? []
+                            : []
+                        let config = SonioxRealtimeConfig(targetLanguage: activeSettings.targetLanguage, terms: terms)
+                        let handlers = liveTranslationHandlers(epoch: currentEpoch, settings: activeSettings)
+                        client = SonioxRealtimeClient(config: config, apiKey: key, dialer: webSocketDialer,
+                                                      onAction: handlers.action, onError: handlers.error)
+                    } else {
+                        let region = activeSettings.liveTranslateRegion
+                        let config = LiveTranslateConfig(
+                            region: region, workspaceID: activeSettings.aliyunWorkspaceID(for: region),
+                            targetLanguage: activeSettings.targetLanguage, audioEnabled: spoken.enabled,
+                            voice: activeSettings.liveTranslateVoice, voiceClone: activeSettings.liveTranslateVoiceClone,
+                            visionEnabled: activeSettings.visionAssistEnabled && settings.liveTranslationProvider == .aliyun
+                        )
+                        client = makeLiveTranslateClient(config: config, apiKey: aliyunKey(for: region),
+                                                         initialAudioEpoch: spoken.externalEpoch,
                                                          captureEpoch: currentEpoch, settings: activeSettings)
+                    }
+                    guard !terminating else { throw CancellationError() }
                     liveTranslateClient = client
                     try await client.start()
+                    guard !terminating else { throw CancellationError() }
                     startPCMSender { pcm in await client.sendPCM16k(pcm) }
-                    let engine = makeCapture(settings: settings, streamingOnly: true)
+                    let engine = makeCapture(settings: activeSettings, streamingOnly: true)
                     capture = engine
-                    try await engine.start(settings: settings)
+                    try await engine.start(settings: activeSettings)
+                    if let failure = liveTranslationStartupFailure { throw BridgeError(failure, retryable: false) }
                 } else {
                     spoken.setExternalAudioMode(false)
                     if needsTranslation && settings.provider == .custom { _ = try TranslationClient.endpoint(settings.baseURL); guard !settings.model.isEmpty else { throw BridgeError("请先到翻译设置填写模型名称并保存。", retryable: false) } }
@@ -497,13 +602,17 @@ final class AppModel: ObservableObject {
                         try await engine.start(settings: settings)
                     }
                 }
+                guard !terminating else { throw CancellationError() }
                 finalizedWindows.removeAll(); draftCaption = nil; draftText = ""
                 lastAudioAt = Date()
                 if !useLiveTranslate {
                     spoken.endMeeting()
                     spokenOrder.removeAll()
                 }
-                isRunning = true; startedAt = Date(); isStarting = false; notice = ""
+                let sessionStart = Date()
+                isRunning = true; startedAt = sessionStart; isStarting = false; notice = ""
+                if settings.liveTranslationProvider == .aliyun && settings.visionAssistEnabled { startVisionAssist() }
+                recordSessionStart(id: sessionID, at: sessionStart)
                 diagnostics?.record(.captureReady)
                 sleepActivity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiatedAllowingIdleSystemSleep], reason: "听桥正在持续收音和翻译会议")
                 publishPhone(); pump()
@@ -521,8 +630,10 @@ final class AppModel: ObservableObject {
     }
 
     func stop() {
+        stopVisionAssist()
         guard !isStarting, !isStopping else { return }
         isRunning = false; isStopping = true; isReconnecting = false
+        recordSessionEnd(id: sessionID, at: Date())
         diagnostics?.record(.captureStop)
         spokenOrder.removeAll(); spoken.endMeeting()
         captureRetry?.cancel(); captureRetry = nil
@@ -548,6 +659,38 @@ final class AppModel: ObservableObject {
             level = 0; isStopping = false
             persist(); publishPhone(); pump()
         }
+    }
+
+    private func startVisionAssist() {
+        guard isRunning, settings.liveTranslationProvider == .aliyun, settings.visionAssistEnabled,
+              captureSettings?.liveTranslationProvider == .aliyun,
+              let client = liveTranslateClient as? LiveTranslateClient else { return }
+        screenVisionMonitor.start(settings: settings, onFrame: { [weak self, weak client] jpeg in
+            guard let self, self.isRunning, self.settings.liveTranslationProvider == .aliyun,
+                  self.settings.visionAssistEnabled, let client else { return }
+            Task { await client.sendImageJPEG(jpeg) }
+        }, onHint: { [weak self] hint in self?.visionStatusHint = hint })
+    }
+    private func stopVisionAssist() {
+        screenVisionMonitor.stop(); visionStatusHint = ""
+        if let client = liveTranslateClient as? LiveTranslateClient {
+            Task { await client.setVisionEnabled(false) }
+        }
+    }
+    func setVisionAssistEnabled(_ enabled: Bool) {
+        settings.visionAssistEnabled = enabled
+        settings.save()
+        guard isRunning, settings.liveTranslationProvider == .aliyun,
+              captureSettings?.liveTranslationProvider == .aliyun,
+              let client = liveTranslateClient as? LiveTranslateClient else { if !enabled { stopVisionAssist() }; return }
+        if enabled {
+            Task { [weak self] in
+                await client.setVisionEnabled(true)
+                guard let self, self.isRunning, self.settings.visionAssistEnabled,
+                      self.settings.liveTranslationProvider == .aliyun else { return }
+                self.startVisionAssist()
+            }
+        } else { stopVisionAssist() }
     }
 
     private func startPCMSender(_ send: @escaping @Sendable (Data) async -> Void) {
@@ -603,17 +746,28 @@ final class AppModel: ObservableObject {
 
     func makeLiveTranslateClient(config: LiveTranslateConfig, apiKey: String, initialAudioEpoch: Int,
                                  captureEpoch: UUID, settings: AppSettings) -> LiveTranslateClient {
-        LiveTranslateClient(config: config, apiKey: apiKey, dialer: webSocketDialer,
-                            initialAudioEpoch: initialAudioEpoch,
-                            onAction: { [weak self] action in
-            Task { @MainActor in self?.handleLiveTranslateAction(action, epoch: captureEpoch, settings: settings) }
-        }, onError: { [weak self] message, retryable in
-            Task { @MainActor in
-                guard let self, self.captureEpoch == captureEpoch else { return }
-                self.notice = message
-                if !retryable && self.isRunning { self.stop() }
+        let handlers = liveTranslationHandlers(epoch: captureEpoch, settings: settings)
+        return LiveTranslateClient(config: config, apiKey: apiKey, dialer: webSocketDialer,
+                                   initialAudioEpoch: initialAudioEpoch, onAction: handlers.action, onError: handlers.error)
+    }
+
+    private func liveTranslationHandlers(epoch: UUID, settings: AppSettings)
+        -> (action: @Sendable (LiveTranslateAction) -> Void, error: @Sendable (String, Bool) -> Void) {
+        (
+            { [weak self] action in
+                Task { @MainActor in self?.handleLiveTranslateAction(action, epoch: epoch, settings: settings) }
+            },
+            { [weak self] message, retryable in
+                Task { @MainActor in
+                    guard let self, self.captureEpoch == epoch, !self.terminating else { return }
+                    self.notice = message
+                    if !retryable {
+                        if self.isRunning { self.stop() }
+                        else if self.isStarting { self.liveTranslationStartupFailure = message }
+                    }
+                }
             }
-        })
+        )
     }
 
     func attachLiveTranslateForTesting(_ client: LiveTranslateClient?) {
@@ -657,6 +811,11 @@ final class AppModel: ObservableObject {
         guard epoch == captureEpoch else { return }
         switch action {
         case .draft(let id, let date, let original, let translated):
+            if original.isEmpty && translated.isEmpty {
+                if pendingLiveDraft?.id == id { clearPendingLiveDraft() }
+                if draftCaption?.id == id { draftCaption = nil; draftText = ""; publishPhone() }
+                return
+            }
             if Self.skipsRecognition(original, language: MeetingLanguage.korean.rawValue) { return }
             scheduleLiveTranslateDraft(id: id, date: date, original: original, translated: translated, epoch: epoch)
         case .commit(let id, let date, let original, let translated):
@@ -1033,8 +1192,10 @@ final class AppModel: ObservableObject {
     }
     func forgetPhone(_ id: String) { bluetooth.forget(id) }
     private func publishPhone() {
-        if phoneEnabled || bluetoothEnabled { diagnostics?.record(.phonePublishStart) }
-        let displayable = allCaptions.map { caption in
+        guard phoneEnabled || bluetoothEnabled else { return }
+        diagnostics?.record(.phonePublishStart)
+        let recent = recentCaptions(limit: max(Self.captionPageSize, 1000))
+        let displayable = recent.items.map { caption in
             // Older phone apps display this slot as the caption's second line.
             guard let recognitionStatus = caption.recognitionStatus else { return caption }
             var display = caption
@@ -1046,7 +1207,7 @@ final class AppModel: ObservableObject {
         let snapshot = PhoneSnapshot(status: status, running: isRunning && !isReconnecting, captions: defaultCaptions, pending: pendingCount, totalCount: displayable.count, hasMore: displayable.count > defaultCaptions.count)
         server.publish(snapshot, allCaptions: displayable)
         if bluetoothEnabled { bluetooth.publish(snapshot, allCaptions: displayable) }
-        if phoneEnabled || bluetoothEnabled { diagnostics?.record(.phonePublishEnd) }
+        diagnostics?.record(.phonePublishEnd)
     }
     func copyPhoneURL() { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(phoneURL, forType: .string) }
 
@@ -1084,13 +1245,18 @@ final class AppModel: ObservableObject {
         let context: [TranslationContextTurn]
         let background: [TranslationContextTurn]
         let minutes = request.minutes ?? 10
+        let contextJobs: [AudioJob] = if let cutoff = mainDisplayClearedAt {
+            jobs.filter { $0.created > cutoff }
+        } else {
+            jobs
+        }
         if request.action == .custom {
             guard let question = request.question, !question.isEmpty else { reply(.error, "请先输入要提问的问题。"); return }
-            context = AssistantContext.window(from: jobs, minutes: minutes, at: Date())
+            context = AssistantContext.window(from: contextJobs, minutes: minutes, at: Date())
             background = []
             guard !context.isEmpty else { reply(.error, "最近 \(minutes) 分钟内还没有正式字幕，可以调大时间范围后再试。"); return }
         } else {
-            let snapshot = AssistantContext.snapshot(from: jobs, session: isRunning ? sessionID : nil, at: Date())
+            let snapshot = AssistantContext.snapshot(from: contextJobs, session: isRunning ? sessionID : nil, at: Date())
             context = snapshot.target
             background = snapshot.background
             guard !context.isEmpty else { reply(.error, "等有正式字幕后，再使用会议助手。"); return }
@@ -1127,6 +1293,7 @@ final class AppModel: ObservableObject {
     }
 
     func testPreTranslateAPI() {
+        guard !settings.liveTranslateEnabled else { return }
         guard preTranslateKeyReady else { preTranslateAPIResult = "请先完成钥匙串授权，或填写新的预翻译密钥。"; return }
         checkingPreTranslateAPI = true; preTranslateAPIResult = "正在测试预翻译连接…"
         let pre = settings.preTranslationSettings
@@ -1141,6 +1308,7 @@ final class AppModel: ObservableObject {
         }
     }
     func testAPI() {
+        guard !settings.liveTranslateEnabled else { return }
         guard providerKeyReady else { apiResult = "请先完成钥匙串授权，或填写新的密钥。"; return }
         checkingAPI = true; apiResult = "正在测试…"
         let client = TranslationClient(settings: settings, key: settings.provider == .googleCloud ? googleKey : customKey)
@@ -1219,12 +1387,173 @@ final class AppModel: ObservableObject {
             }
         }
     }
+    private var sessionMetaURL: URL? {
+        store?.root.appendingPathComponent("sessions.json")
+    }
+    private func loadSessionMetas(from root: URL) {
+        let url = root.appendingPathComponent("sessions.json")
+        guard let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([MeetingSessionMeta].self, from: data) else { return }
+        sessionMetas = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+    }
+    private func saveSessionMetas() {
+        guard let url = sessionMetaURL else { return }
+        let list = Array(sessionMetas.values)
+        if let data = try? JSONEncoder().encode(list) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+    private func recordSessionStart(id: UUID, at date: Date) {
+        sessionMetas[id] = MeetingSessionMeta(id: id, startedAt: date, endedAt: nil)
+        saveSessionMetas()
+    }
+    private func recordSessionEnd(id: UUID, at date: Date) {
+        if var meta = sessionMetas[id] {
+            meta.endedAt = max(meta.startedAt, date)
+            sessionMetas[id] = meta
+        } else if let start = startedAt {
+            sessionMetas[id] = MeetingSessionMeta(id: id, startedAt: start, endedAt: max(start, date))
+        }
+        saveSessionMetas()
+    }
+
+    var hasAnyHistoryRecords: Bool {
+        jobs.contains { !$0.original.isEmpty || ($0.deletedAt == nil && $0.stage != .done) }
+    }
+    var meetingSessions: [MeetingSessionSummary] {
+        var groups: [UUID: (first: Date, last: Date, count: Int, pending: Int, preview: String)] = [:]
+        for job in jobs {
+            let activePending = job.deletedAt == nil && job.stage != .done
+            guard !job.original.isEmpty || activePending else { continue }
+            let sample = !job.translated.isEmpty ? job.translated : job.original
+            if var existing = groups[job.sessionID] {
+                if job.created < existing.first { existing.first = job.created }
+                if job.created > existing.last { existing.last = job.created }
+                existing.count += 1
+                if activePending { existing.pending += 1 }
+                if existing.preview.isEmpty && !sample.isEmpty { existing.preview = sample }
+                groups[job.sessionID] = existing
+            } else {
+                groups[job.sessionID] = (job.created, job.created, 1, activePending ? 1 : 0, sample)
+            }
+        }
+        let now = Date()
+        return groups.map { id, info in
+            let meta = sessionMetas[id]
+            let ongoing = isRunning && id == sessionID
+            let start = meta?.startedAt ?? info.first
+            let end = ongoing ? now : max(start, meta?.endedAt ?? info.last)
+            return MeetingSessionSummary(id: id, startedAt: start, endedAt: end,
+                                         count: info.count, preview: info.preview,
+                                         isOngoing: ongoing, pendingCount: info.pending)
+        }.sorted { $0.startedAt > $1.startedAt }
+    }
+
+    func jobsForSession(_ id: UUID) -> [AudioJob] {
+        jobs.filter { $0.sessionID == id && (!$0.original.isEmpty || ($0.deletedAt == nil && $0.stage != .done)) }
+    }
+
+    func removeSession(_ id: UUID) {
+        let ids = Set(jobs.filter { $0.sessionID == id }.map(\.id))
+        guard !ids.isEmpty else { return }
+        permanentlyDeleteRecords(ids)
+        sessionMetas.removeValue(forKey: id)
+        saveSessionMetas()
+    }
+
+    func permanentlyDeleteRecords(_ ids: Set<UUID>) {
+        guard storageHealthy, !ids.isEmpty else { return }
+        let removed = jobs.filter { ids.contains($0.id) }
+        guard !removed.isEmpty else { return }
+        let old = jobs
+        if let store {
+            for job in removed { try? store.permanentlyRemoveAudio(job) }
+        }
+        jobs.removeAll { ids.contains($0.id) }
+        guard persist() else { jobs = old; return }
+        for job in removed { releaseAudio(job.id) }
+        spokenOrder.removeAll { ids.contains($0) }
+        spoken.remove(ids)
+        if let id = recognitionJobID, ids.contains(id) { recognitionTask?.cancel() }
+        for id in ids {
+            translationTasks[id]?.cancel()
+            refiningTasks[id]?.cancel(); refiningTasks.removeValue(forKey: id)
+            releaseRefinableAudio(id)
+        }
+        if let draftCaption, ids.contains(draftCaption.id) { self.draftCaption = nil; draftText = "" }
+        publishPhone()
+        notice = "已永久删除 \(removed.count) 段记录。"
+    }
+
+    func permanentlyClearAllHistory() {
+        guard storageHealthy, !jobs.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = "永久清空全部会议记录？"
+        alert.informativeText = "将永久删除全部 \(meetingSessions.count) 场会议（共 \(jobs.count) 条数据库记录及对应音频），之后无法撤销。"
+        alert.addButton(withTitle: "取消"); alert.addButton(withTitle: "永久清空")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        let ids = Set(jobs.map(\.id))
+        permanentlyDeleteRecords(ids)
+        sessionMetas.removeAll()
+        saveSessionMetas()
+    }
+
+    func exportSession(_ id: UUID) {
+        let sessionJobs = jobsForSession(id)
+        guard !sessionJobs.isEmpty else { return }
+        let start = sessionMetas[id]?.startedAt ?? sessionJobs.first?.created ?? Date()
+        exportJobs(sessionJobs, startedAt: start, includeArchived: true)
+    }
+
+    func exportCurrentView() {
+        let targetJobs = jobs.filter { isVisibleOnMainDisplay($0) }
+        guard !targetJobs.isEmpty else { return }
+        let start = startedAt ?? targetJobs.first?.created ?? Date()
+        exportJobs(targetJobs, startedAt: start, includeArchived: false)
+    }
+
     func export() {
+        let start = startedAt ?? meetingSessions.first?.startedAt ?? Date()
+        exportJobs(jobs, startedAt: start, includeArchived: true)
+    }
+
+    func clearMainDisplay() {
+        previousMainDisplayClearedAt = mainDisplayClearedAt
+        let now = Date()
+        mainDisplayClearedAt = now
+        canUndoClearMainDisplay = true
+        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: "mainDisplayClearedAt")
+        assistantReply = nil; assistantTask?.cancel()
+        clearPendingLiveDraft()
+        cancelDraftPreTranslation()
+        previewTask?.cancel(); draftCaption = nil; draftText = ""; draftWindowID = nil; draftStability = DraftStability()
+        spokenOrder.removeAll()
+        mainCaptionLimit = Self.captionPageSize
+        floatingCaptionLimit = Self.captionPageSize
+        publishPhone()
+        notice = "已清空当前界面上下文，历史记录仍保留在「会议记录」中。"
+    }
+
+    func undoClearMainDisplay() {
+        guard canUndoClearMainDisplay else { return }
+        mainDisplayClearedAt = previousMainDisplayClearedAt
+        previousMainDisplayClearedAt = nil
+        canUndoClearMainDisplay = false
+        if let restored = mainDisplayClearedAt {
+            UserDefaults.standard.set(restored.timeIntervalSince1970, forKey: "mainDisplayClearedAt")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "mainDisplayClearedAt")
+        }
+        publishPhone()
+        notice = "已恢复刚才清空的主界面记录。"
+    }
+
+    private func exportJobs(_ targetJobs: [AudioJob], startedAt: Date, includeArchived: Bool) {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "听桥会议-\(Date().formatted(.iso8601.year().month().day())).txt"
+        panel.nameFieldStringValue = MeetingSessionSummary.exportFilename(startedAt: startedAt)
         panel.allowedContentTypes = [.plainText]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let text = TranscriptExport.render(jobs)
+        let text = TranscriptExport.render(targetJobs, includeArchived: includeArchived)
         do { try text.write(to: url, atomically: true, encoding: .utf8); notice = "会议记录已导出。" }
         catch { notice = "导出失败：\(error.localizedDescription)" }
     }
@@ -1678,9 +2007,10 @@ final class AppModel: ObservableObject {
     }
 
     func setSpokenEnabled(_ value: Bool) {
+        guard settings.liveTranslationProvider != .soniox else { return }
         spokenOrder.removeAll()
         spoken.setEnabled(value)
-        if let liveTranslateClient {
+        if let liveTranslateClient = liveTranslateClient as? LiveTranslateClient {
             let epoch = spoken.externalEpoch
             Task { await liveTranslateClient.setAudioEnabled(value, audioEpoch: epoch) }
         }
@@ -1688,6 +2018,7 @@ final class AppModel: ObservableObject {
 
     private func drainSpokenTranslations() {
         guard isRunning, spoken.enabled, !spoken.externalAudioMode else { return }
+        guard captureSettings?.liveTranslationProvider != .soniox else { return }
         while let id = spokenOrder.first {
             guard let job = jobs.first(where: { $0.id == id && $0.deletedAt == nil }) else {
                 spokenOrder.removeFirst()
@@ -1770,6 +2101,8 @@ final class AppModel: ObservableObject {
     }
     func waitForPipelineRecovery() async { await pipelineRecovery?.value }
     func shutdown() async {
+        stopVisionAssist()
+        if isRunning { recordSessionEnd(id: sessionID, at: Date()) }
         terminating = true; isRunning = false
         clearPendingLiveDraft()
         cancelDraftPreTranslation()

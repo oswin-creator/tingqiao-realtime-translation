@@ -160,6 +160,39 @@ enum MeetingLanguage: String, Codable, CaseIterable {
     static func sourceName(_ locale: String) -> String { Self(rawValue: locale)?.title ?? locale }
 }
 
+enum LiveTranslationProvider: String, Codable, CaseIterable, Equatable, Sendable {
+    case off, aliyun, soniox
+
+    var title: String {
+        switch self {
+        case .off: return "关闭"
+        case .aliyun: return "阿里云 Qwen3.8 LiveTranslate"
+        case .soniox: return "Soniox Real-Time Translation"
+        }
+    }
+}
+
+enum VisionSensitivity: String, Codable, CaseIterable, Equatable, Sendable {
+    case precise, slideChange, majorChange
+    var title: String {
+        switch self {
+        case .precise: return "精确变化"
+        case .slideChange: return "PPT 换页（推荐）"
+        case .majorChange: return "大幅切换"
+        }
+    }
+}
+enum VisionTriggerMode: String, Codable, CaseIterable, Equatable, Sendable {
+    case scheduled, inputTriggered, smart
+    var title: String {
+        switch self {
+        case .scheduled: return "定时检测"
+        case .inputTriggered: return "键鼠触发"
+        case .smart: return "动态智能（推荐）"
+        }
+    }
+}
+
 struct AppSettings: Codable {
     var mode: MeetingMode = .online
     var language = "en-US"
@@ -185,7 +218,19 @@ struct AppSettings: Codable {
     var floatingOpacity = 1.0
     var floatingAlwaysOnTop = true
     var floatingFontSize = 24.0
-    var liveTranslateEnabled = false
+    var visionAssistEnabled = false
+    var visionSensitivity: VisionSensitivity = .slideChange
+    var visionTriggerMode: VisionTriggerMode = .smart
+    var visionIntervalSeconds: Double = 2.0
+    var visionAssistAvailable: Bool { liveTranslationProvider == .aliyun }
+    var liveTranslationProvider: LiveTranslationProvider = .off
+    var liveTranslateEnabled: Bool {
+        get { liveTranslationProvider != .off }
+        set {
+            if !newValue { liveTranslationProvider = .off }
+            else if liveTranslationProvider == .off { liveTranslationProvider = .aliyun }
+        }
+    }
     var liveTranslateRegion: AliyunRegion = .beijing
     var liveTranslateVoice = "Tina"
     var liveTranslateVoiceClone = false
@@ -226,12 +271,15 @@ struct AppSettings: Codable {
         case recognitionEngine, localRecognition, showOriginal, fontSize, useTranslationContext, translationContextCount
         case floatingOpacity, floatingAlwaysOnTop, floatingFontSize
         case useTerminology, useTerminologyMemory, terminologyDomains
-        case liveTranslateEnabled, liveTranslateRegion, liveTranslateVoice, liveTranslateVoiceClone
+        case visionAssistEnabled, visionSensitivity, visionTriggerMode, visionIntervalSeconds
+        case liveTranslationProvider, liveTranslateRegion, liveTranslateVoice, liveTranslateVoiceClone
         case aliyunBeijingWorkspaceID, aliyunSingaporeWorkspaceID, cloudASRRegion
     }
 }
 
 extension AppSettings {
+    private enum LegacyCodingKeys: String, CodingKey { case liveTranslateEnabled }
+
     // Adding preferences must preserve the user's existing provider and audio setup.
     init(from decoder: Decoder) throws {
         self.init()
@@ -260,7 +308,16 @@ extension AppSettings {
         floatingOpacity = min(1, max(0, try values.decodeIfPresent(Double.self, forKey: .floatingOpacity) ?? floatingOpacity))
         floatingAlwaysOnTop = try values.decodeIfPresent(Bool.self, forKey: .floatingAlwaysOnTop) ?? floatingAlwaysOnTop
         floatingFontSize = min(48, max(12, try values.decodeIfPresent(Double.self, forKey: .floatingFontSize) ?? fontSize))
-        liveTranslateEnabled = try values.decodeIfPresent(Bool.self, forKey: .liveTranslateEnabled) ?? liveTranslateEnabled
+        if values.contains(.liveTranslationProvider) {
+            liveTranslationProvider = try values.decode(LiveTranslationProvider.self, forKey: .liveTranslationProvider)
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            liveTranslateEnabled = try legacy.decodeIfPresent(Bool.self, forKey: .liveTranslateEnabled) ?? false
+        }
+        visionAssistEnabled = try values.decodeIfPresent(Bool.self, forKey: .visionAssistEnabled) ?? visionAssistEnabled
+        visionSensitivity = try values.decodeIfPresent(VisionSensitivity.self, forKey: .visionSensitivity) ?? visionSensitivity
+        visionTriggerMode = try values.decodeIfPresent(VisionTriggerMode.self, forKey: .visionTriggerMode) ?? visionTriggerMode
+        visionIntervalSeconds = try values.decodeIfPresent(Double.self, forKey: .visionIntervalSeconds) ?? visionIntervalSeconds
         liveTranslateRegion = try values.decodeIfPresent(AliyunRegion.self, forKey: .liveTranslateRegion) ?? liveTranslateRegion
         liveTranslateVoice = try values.decodeIfPresent(String.self, forKey: .liveTranslateVoice) ?? liveTranslateVoice
         liveTranslateVoiceClone = try values.decodeIfPresent(Bool.self, forKey: .liveTranslateVoiceClone) ?? liveTranslateVoiceClone
@@ -378,6 +435,57 @@ struct AssistantReply: Codable, Equatable {
     enum State: String, Codable { case waiting, ready, error }
 }
 
+struct MeetingSessionMeta: Codable, Equatable, Identifiable {
+    var id: UUID
+    var startedAt: Date
+    var endedAt: Date?
+}
+
+struct MeetingSessionSummary: Identifiable, Equatable {
+    var id: UUID
+    var startedAt: Date
+    var endedAt: Date
+    var count: Int
+    var preview: String
+    var isOngoing: Bool
+    var pendingCount: Int
+
+    var duration: TimeInterval { max(0, endedAt.timeIntervalSince(startedAt)) }
+
+    static func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 { return String(format: "%d小时%02d分%02d秒", h, m, s) }
+        if m > 0 { return String(format: "%d分%02d秒", m, s) }
+        return "\(s)秒"
+    }
+
+    static func formatRange(start: Date, end: Date, ongoing: Bool) -> String {
+        let cal = Calendar.current
+        let full = DateFormatter()
+        full.dateFormat = "yyyy/MM/dd HH:mm:ss"
+        if ongoing {
+            return "\(full.string(from: start)) → 进行中"
+        }
+        if cal.isDate(start, inSameDayAs: end) {
+            let timeOnly = DateFormatter()
+            timeOnly.dateFormat = "HH:mm:ss"
+            return "\(full.string(from: start)) → \(timeOnly.string(from: end))"
+        }
+        let shortDate = DateFormatter()
+        shortDate.dateFormat = "MM/dd HH:mm:ss"
+        return "\(full.string(from: start)) → \(shortDate.string(from: end))"
+    }
+
+    static func exportFilename(startedAt: Date) -> String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        return "听桥翻译-\(df.string(from: startedAt)).txt"
+    }
+}
+
 struct Caption: Codable, Identifiable, Equatable {
     var isDraft: Bool? = nil
     var isProvisional: Bool? = nil
@@ -435,8 +543,8 @@ struct AudioJob: Codable, Identifiable, Equatable {
 }
 
 enum TranscriptExport {
-    static func render(_ jobs: [AudioJob]) -> String {
-        jobs.enumerated().filter { $0.element.deletedAt == nil && !$0.element.original.isEmpty }
+    static func render(_ jobs: [AudioJob], includeArchived: Bool = false) -> String {
+        jobs.enumerated().filter { (includeArchived || $0.element.deletedAt == nil) && !$0.element.original.isEmpty }
             .sorted { lhs, rhs in lhs.element.created == rhs.element.created ? lhs.offset < rhs.offset : lhs.element.created < rhs.element.created }
             .map { _, job in
                 "[\(job.created.formatted(date: .numeric, time: .standard))]\n原文：\(job.original)\n译文：\(job.translated.isEmpty ? "（待翻译）" : job.translated)"
@@ -452,39 +560,59 @@ struct BridgeError: LocalizedError {
 }
 
 enum SecretStore {
-    // Check item metadata only. This never loads the saved key into a text field
-    // and never opens an authentication prompt just to show a saved indicator.
-    static func contains(_ account: String) throws -> Bool {
+    private static let service = "cn.tingqiao.bridge"
+    private static let bundleAccount = "secrets-bundle-v1"
+    private static let savedAccountsKey = "secretStore.savedAccounts.v1"
+    private static let knownLegacyAccounts = [
+        "custom-api",
+        "google-cloud",
+        "aliyun-beijing",
+        "aliyun-singapore",
+        "pretranslate-custom-api",
+        "assistant-api",
+        "soniox-api"
+    ]
+    private static let lock = NSLock()
+    private static var bundleLoaded = false
+    private static var cache: [String: String] = [:]
+
+    private static func rawContains(_ account: String) -> Bool {
         let authentication = LAContext()
         authentication.interactionNotAllowed = true
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "cn.tingqiao.bridge",
+            kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecReturnAttributes as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
             kSecUseAuthenticationContext as String: authentication
         ]
-        let status = SecItemCopyMatching(query as CFDictionary, nil)
-        if status == errSecItemNotFound { return false }
-        guard status == errSecSuccess else {
-            throw BridgeError("暂未确认钥匙串里的密钥，请重新检查或在系统提示中允许访问。", retryable: false)
-        }
-        return true
+        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
     }
 
-    static func read(_ account: String) throws -> String {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "cn.tingqiao.bridge", kSecAttrAccount as String: account, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+    private static func rawRead(_ account: String) throws -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return "" }
+        if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data else {
             throw BridgeError("尚未读取到已保存的 API 密钥，请处理 macOS 钥匙串提示，或在翻译设置中重新读取（\(status)）。", retryable: false)
         }
         return String(data: data, encoding: .utf8) ?? ""
     }
-    static func write(_ value: String, account: String) throws {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "cn.tingqiao.bridge", kSecAttrAccount as String: account]
+
+    private static func rawWrite(_ value: String, account: String) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
         let status: OSStatus
         if value.isEmpty {
             status = SecItemDelete(query as CFDictionary)
@@ -495,7 +623,107 @@ enum SecretStore {
                 status = SecItemAdd(query.merging(update) { _, new in new } as CFDictionary, nil)
             } else { status = existing }
         }
-        guard status == errSecSuccess || (value.isEmpty && status == errSecItemNotFound) else { throw BridgeError("钥匙串保存失败（\(status)），请重新保存。", retryable: false) }
+        guard status == errSecSuccess || (value.isEmpty && status == errSecItemNotFound) else {
+            throw BridgeError("钥匙串保存失败（\(status)），请重新保存。", retryable: false)
+        }
+    }
+
+    private static func rawDelete(_ account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    private static func saveBundleLocked() throws {
+        let filtered = cache.filter { !$0.value.isEmpty }
+        cache = filtered
+        UserDefaults.standard.set(Array(filtered.keys).sorted(), forKey: savedAccountsKey)
+        if filtered.isEmpty {
+            rawDelete(bundleAccount)
+            return
+        }
+        let data = try JSONEncoder().encode(filtered)
+        guard let text = String(data: data, encoding: .utf8) else { return }
+        try rawWrite(text, account: bundleAccount)
+    }
+
+    private static func ensureLoadedLocked(extraAccount: String? = nil) throws {
+        if !bundleLoaded {
+            if let raw = try rawRead(bundleAccount),
+               let data = raw.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+                cache = decoded
+            } else {
+                cache = [:]
+            }
+            var migrated = false
+            var accountsToCheck = knownLegacyAccounts
+            if let extraAccount, !accountsToCheck.contains(extraAccount) {
+                accountsToCheck.append(extraAccount)
+            }
+            for legacy in accountsToCheck where rawContains(legacy) {
+                if let val = try rawRead(legacy) {
+                    if !val.isEmpty && (cache[legacy] ?? "").isEmpty {
+                        cache[legacy] = val
+                        migrated = true
+                    }
+                    rawDelete(legacy)
+                }
+            }
+            if migrated {
+                try saveBundleLocked()
+            } else {
+                UserDefaults.standard.set(Array(cache.keys.filter { !(cache[$0] ?? "").isEmpty }).sorted(), forKey: savedAccountsKey)
+            }
+            bundleLoaded = true
+        } else if let extraAccount, cache[extraAccount] == nil, rawContains(extraAccount) {
+            if let val = try rawRead(extraAccount) {
+                if !val.isEmpty {
+                    cache[extraAccount] = val
+                    try saveBundleLocked()
+                }
+                rawDelete(extraAccount)
+            }
+        }
+    }
+
+    // Check item metadata only when not yet loaded. Never opens an authentication prompt just to show a saved indicator.
+    static func contains(_ account: String) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if bundleLoaded {
+            if let val = cache[account], !val.isEmpty { return true }
+            return rawContains(account)
+        }
+        if rawContains(account) { return true }
+        if rawContains(bundleAccount),
+           let saved = UserDefaults.standard.stringArray(forKey: savedAccountsKey) {
+            return saved.contains(account)
+        }
+        return false
+    }
+
+    static func read(_ account: String) throws -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        try ensureLoadedLocked(extraAccount: account)
+        return cache[account] ?? ""
+    }
+
+    static func write(_ value: String, account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try ensureLoadedLocked(extraAccount: account)
+        if value.isEmpty {
+            cache.removeValue(forKey: account)
+        } else {
+            cache[account] = value
+        }
+        try saveBundleLocked()
+        if rawContains(account) { rawDelete(account) }
     }
 }
 

@@ -32,7 +32,7 @@
 | --- | --- |
 | **Two ways to listen** | Capture system or application audio for online meetings, or choose a built-in, USB, or Bluetooth microphone in person. |
 | **16 language choices** | Choose source and target independently. Whisper uses one multilingual model for all choices. |
-| **Your recognition engine** | Apple speech, Whisper Turbo, Whisper Large V3, Qwen3-ASR-1.7B, or Alibaba Cloud Bailian online ASR & LiveTranslate. Local models are downloaded separately. |
+| **Your recognition engine** | Local/standalone (Apple speech, Whisper Turbo, Whisper Large V3, Qwen3-ASR-1.7B, Alibaba Cloud ASR) or cloud all-in-one live translation (Alibaba Cloud Qwen3.8 LiveTranslate with optional 480p screen vision assist, or Soniox Real-Time Translation). |
 | **Your translation provider** | Google trial endpoint, Google Cloud Translation, Index-Translate, or a Chat Completions-compatible API (with optional two-stage pre-translation). |
 | **Context that stays in context** | Optionally send the preceding 1–6 segments to the translation model. Only the current segment becomes its subtitle. |
 | **Captions where you need them** | A resizable desktop overlay with font, opacity, pinning, history scrolling, and follow-latest controls. Android receives captions over Wi-Fi or BLE. |
@@ -83,9 +83,9 @@ In online mode, TingQiao reads playback audio through ScreenCaptureKit and leave
 
 | Platform | Download | Requirements |
 | --- | --- | --- |
-| Mac | [TingQiao 0.2.61 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.61/TingQiao-macOS-arm64-0.2.61.dmg) | Apple silicon, macOS 14+ |
-| Android companion | [TingQiao Captions 0.3.6 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.61/TingQiao-Captions-Android-0.3.6.apk) | Android 8+ |
-| Integrity | [SHA-256 checksums](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.2.61/SHA256SUMS.txt) | Verify downloaded files |
+| Mac | [TingQiao 0.3.0 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.0/TingQiao-macOS-arm64-0.3.0.dmg) | Apple silicon, macOS 14+ |
+| Android companion | [TingQiao Captions 0.3.6 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.0/TingQiao-Captions-Android-0.3.6.apk) | Android 8+ |
+| Integrity | [SHA-256 checksums](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.0/SHA256SUMS.txt) | Verify downloaded files |
 
 Open the DMG and drag TingQiao to Applications. Install the APK on Android, or scan the Mac's Wi-Fi QR code with a phone camera and read captions directly in the browser. Mac and phone must share the same Wi-Fi for browser access.
 
@@ -93,14 +93,14 @@ The Mac preview uses a stable self-signed release identity and is not Apple-nota
 
 Local ASR weights are downloaded separately from the sources shown in settings. Each model can be removed individually.
 
-## What changed in 0.2.61
+## What changed in 0.3.0
 
-- Fixed right-rail card overflow/clipping with a balanced two-row assistant button layout.
-- Fixed in-app auto-update so the app automatically closes sheets, exits cleanly, and relaunches into the new version after download.
-- Includes responsive small-screen window sizing (`720 × 500` min), Alibaba Cloud Bailian online ASR & LiveTranslate, two-stage refinement & translation, custom-window assistant, and 200-caption pagination.
-- [Release notes](docs/RELEASE-0.2.61.md).
+- Added strictly in-memory 480p Vision-Assisted Translation for Alibaba Cloud Qwen3.8 LiveTranslate (3 sensitivity tiers, 3 trigger modes, main-bar toggle with popover, auto frame replay on reconnect).
+- Added Soniox Real-Time Translation (`stt-rt-v6`) with terminology context and stream reconnect; hardened Qwen3.8 LiveTranslate with heartbeat, pause-tolerant stall detection, and 15s unacked audio replay.
+- Split Speech Recognition into "Local / Standalone" vs "Cloud All-in-One", refreshed UI surfaces and micro-interactions, migrated floating captions to `NSTableView`, grouped Meeting History into collapsible sessions with exact timestamps/duration, and consolidated API keys into a single Keychain item.
+- [Release notes](docs/RELEASE-0.3.0.md).
 
-## Recognition models · 0.2.61
+## Recognition models · 0.3.0
 
 | Engine | Download | Installed | Language |
 | --- | --- | --- | --- |

@@ -557,6 +557,22 @@ actor TerminologyService {
         _ = load()
         return (library?.domains.map(\.id) ?? MeetingDomain.allCases.map(\.rawValue)).sorted()
     }
+    func realtimeTerms(selectedDomains: Set<String>) -> [String] {
+        guard !selectedDomains.isEmpty else { return [] }
+        _ = load()
+        guard let library else { return [] }
+        var terms: [String] = []
+        var seen = Set<String>()
+        for entry in library.entries where selectedDomains.contains(entry.domain) {
+            for language in entry.forms.keys.sorted() {
+                guard let preferred = entry.forms[language]?.preferred,
+                      seen.insert(TermText.normalized(preferred)).inserted else { continue }
+                terms.append(preferred)
+                if terms.count == 100 { return terms }
+            }
+        }
+        return terms
+    }
     func prepare(source: String) { _ = load(); _ = index(for: source) }
     func reload() -> (Int, String) {
         clearIndexes(); library = nil; attemptedLoad = false; warning = ""; sourceSummary = "未安装 Wikidata 本地数据包"

@@ -8,17 +8,18 @@ struct MeetingCaptionList: NSViewRepresentable {
     let fontSize: Double
     let reading: SpokenReadingState
     @Binding var followsLatest: Bool
+    var floatingOpacity: Double? = nil
     var hasMoreHistory: Bool = false
     var onLoadMore: (() -> Void)? = nil
-    let onDelete: (UUID) -> Void
+    let onDelete: ((UUID) -> Void)?
 
     func makeNSView(context: Context) -> MeetingCaptionScrollView {
-        MeetingCaptionScrollView(reading: reading)
+        MeetingCaptionScrollView(reading: reading, isFloating: floatingOpacity != nil)
     }
 
     func updateNSView(_ view: MeetingCaptionScrollView, context: Context) {
         let follow = $followsLatest
-        view.update(captions: captions, style: .init(showOriginal: showOriginal, fontSize: fontSize),
+        view.update(captions: captions, style: .init(showOriginal: showOriginal, fontSize: fontSize, floatingOpacity: floatingOpacity),
                     followsLatest: followsLatest, hasMoreHistory: hasMoreHistory,
                     onFollowChanged: { value in
                         if follow.wrappedValue != value { follow.wrappedValue = value }
@@ -31,6 +32,7 @@ final class MeetingCaptionScrollView: NSScrollView, NSTableViewDataSource, NSTab
     struct Style: Equatable {
         var showOriginal = true
         var fontSize = 24.0
+        var floatingOpacity: Double? = nil
     }
 
     private let table = NSTableView()
@@ -44,7 +46,7 @@ final class MeetingCaptionScrollView: NSScrollView, NSTableViewDataSource, NSTab
     private var boundsObserver: NSObjectProtocol?
     private var onFollowChanged: (Bool) -> Void = { _ in }
     private var onLoadMore: (() -> Void)?
-    private var onDelete: (UUID) -> Void = { _ in }
+    private var onDelete: ((UUID) -> Void)?
     private var nextCaptions: [Caption] = []
     private var captions: [Caption] = []
     private var nextStyle = Style()
@@ -55,15 +57,15 @@ final class MeetingCaptionScrollView: NSScrollView, NSTableViewDataSource, NSTab
     private var heights: [UUID: CGFloat] = [:]
     private var measurement: NSHostingController<Row>?
 
-    init(reading: SpokenReadingState) {
+    init(reading: SpokenReadingState, isFloating: Bool = false) {
         super.init(frame: .zero)
         drawsBackground = false
         hasVerticalScroller = true
         table.headerView = nil
         table.backgroundColor = .clear
         table.selectionHighlightStyle = .none
-        table.intercellSpacing = NSSize(width: 0, height: 15)
-        table.rowHeight = 100
+        table.intercellSpacing = NSSize(width: 0, height: isFloating ? 10 : 15)
+        table.rowHeight = isFloating ? 64 : 100
         table.usesAutomaticRowHeights = false
         table.columnAutoresizingStyle = .noColumnAutoresizing
         table.style = .plain
@@ -104,7 +106,7 @@ final class MeetingCaptionScrollView: NSScrollView, NSTableViewDataSource, NSTab
     }
 
     func update(captions: [Caption], style: Style, followsLatest: Bool, hasMoreHistory: Bool = false,
-                onFollowChanged: @escaping (Bool) -> Void, onLoadMore: (() -> Void)? = nil, onDelete: @escaping (UUID) -> Void) {
+                onFollowChanged: @escaping (Bool) -> Void, onLoadMore: (() -> Void)? = nil, onDelete: ((UUID) -> Void)? = nil) {
         self.onFollowChanged = onFollowChanged
         self.onLoadMore = onLoadMore
         self.onDelete = onDelete
@@ -213,9 +215,10 @@ final class MeetingCaptionScrollView: NSScrollView, NSTableViewDataSource, NSTab
 
     private func row(at index: Int) -> Row {
         let caption = captions[index]
+        let deleteHandler: (() -> Void)? = onDelete.map { handler in { handler(caption.id) } }
         return Row(caption: caption, style: style, width: rowWidth,
                    reading: reading?.id == caption.id ? reading : nil,
-                   onDelete: { [weak self] in self?.onDelete(caption.id) })
+                   onDelete: deleteHandler)
     }
 
     private struct Row: View {
@@ -226,18 +229,42 @@ final class MeetingCaptionScrollView: NSScrollView, NSTableViewDataSource, NSTab
         var onDelete: (() -> Void)?
 
         var body: some View {
-            CaptionCard(caption: caption, showOriginal: style.showOriginal, fontSize: style.fontSize,
-                        spokenRange: reading?.range)
-                .overlay {
-                    if reading != nil {
-                        RoundedRectangle(cornerRadius: 16).strokeBorder(Palette.accent.opacity(0.60), lineWidth: 1.5)
+            if let opacity = style.floatingOpacity {
+                floatingCard(opacity: opacity)
+                    .padding(.horizontal, 10)
+                    .frame(width: width, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                CaptionCard(caption: caption, showOriginal: style.showOriginal, fontSize: style.fontSize,
+                            spokenRange: reading?.range)
+                    .overlay {
+                        if reading != nil {
+                            RoundedRectangle(cornerRadius: 16).strokeBorder(Palette.accent.opacity(0.60), lineWidth: 1.5)
+                        }
                     }
+                    .frame(width: width, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .contextMenu {
+                        if let onDelete { Button("删除这条记录", action: onDelete) }
+                    }
+            }
+        }
+
+        @ViewBuilder
+        private func floatingCard(opacity: Double) -> some View {
+            let card = VStack(alignment: .leading, spacing: 4) {
+                if !caption.original.isEmpty && (style.showOriginal || caption.isDraft == true || caption.translated.isEmpty) {
+                    Text(caption.original).font(.system(size: max(11, style.fontSize * 0.62))).foregroundStyle(Palette.muted)
                 }
-                .frame(width: width, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .contextMenu {
-                    if let onDelete { Button("删除这条记录", action: onDelete) }
-                }
+                Text(caption.displayText)
+                    .font(.system(size: style.fontSize, weight: .medium)).foregroundStyle(Palette.ink)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 7)
+                .background(.white.opacity(0.78 * opacity), in: RoundedRectangle(cornerRadius: 10))
+            if caption.isDraft == true || caption.isProvisional == true {
+                card
+            } else {
+                card.textSelection(.enabled)
+            }
         }
     }
 

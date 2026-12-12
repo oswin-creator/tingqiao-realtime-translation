@@ -1,13 +1,21 @@
 import Foundation
 import AVFoundation
+import ImageIO
 
 private final class MockWebSocketConnection: WebSocketConnection, @unchecked Sendable {
     private let lock = NSLock()
     private var incoming: [Result<WebSocketFrame, Error>] = []
     private var waiter: CheckedContinuation<WebSocketFrame, Error>?
-    private(set) var sentFrames: [WebSocketFrame] = []
-    private(set) var closed = false
+    private var frames: [WebSocketFrame] = []
+    private var didClose = false
+    var sentFrames: [WebSocketFrame] { lock.withLock { frames } }
+    var closed: Bool { lock.withLock { didClose } }
     var onSend: ((WebSocketFrame, MockWebSocketConnection) -> Void)?
+    var pingDelay: Double = 0
+    var pingFails = false
+    var failAudioSend = false
+    var failBinarySend = false
+    private(set) var pingCount = 0
 
     func push(_ frame: WebSocketFrame) {
         lock.lock()
@@ -40,16 +48,33 @@ private final class MockWebSocketConnection: WebSocketConnection, @unchecked Sen
 
     func send(_ frame: WebSocketFrame) async throws {
         let hook = lock.withLock { () -> ((WebSocketFrame, MockWebSocketConnection) -> Void)? in
-            sentFrames.append(frame)
+            frames.append(frame)
             return onSend
         }
         hook?(frame, self)
+        if failAudioSend, case .text(let text) = frame, text.contains("input_audio_buffer.append") {
+            failAudioSend = false
+            throw BridgeError("test send failure")
+        }
+        if failBinarySend, case .data = frame {
+            failBinarySend = false
+            throw BridgeError("test binary send failure")
+        }
+    }
+
+    func ping() async throws {
+        lock.withLock { pingCount += 1 }
+        if pingDelay > 0 { try await Task.sleep(nanoseconds: UInt64(pingDelay * 1_000_000_000)) }
+        if pingFails { throw BridgeError("test ping failure") }
     }
 
     func receive() async throws -> WebSocketFrame {
         try await withCheckedThrowingContinuation { continuation in
             lock.lock()
-            if !incoming.isEmpty {
+            if didClose {
+                lock.unlock()
+                continuation.resume(throwing: CancellationError())
+            } else if !incoming.isEmpty {
                 let next = incoming.removeFirst()
                 lock.unlock()
                 continuation.resume(with: next)
@@ -62,7 +87,7 @@ private final class MockWebSocketConnection: WebSocketConnection, @unchecked Sen
 
     func close(code: URLSessionWebSocketTask.CloseCode) {
         lock.lock()
-        closed = true
+        didClose = true
         let activeWaiter = waiter
         waiter = nil
         lock.unlock()
@@ -72,7 +97,8 @@ private final class MockWebSocketConnection: WebSocketConnection, @unchecked Sen
 
 private final class MockWebSocketDialer: WebSocketDialing, @unchecked Sendable {
     private let lock = NSLock()
-    private(set) var requests: [URLRequest] = []
+    private var dialedRequests: [URLRequest] = []
+    var requests: [URLRequest] { lock.withLock { dialedRequests } }
     private var connections: [MockWebSocketConnection]
 
     init(connections: [MockWebSocketConnection]) {
@@ -80,8 +106,9 @@ private final class MockWebSocketDialer: WebSocketDialing, @unchecked Sendable {
     }
 
     func connect(request: URLRequest) async throws -> any WebSocketConnection {
-        lock.withLock {
-            requests.append(request)
+        try lock.withLock {
+            dialedRequests.append(request)
+            guard !connections.isEmpty else { throw BridgeError("no mock WebSocket available") }
             return connections.removeFirst()
         }
     }
@@ -139,23 +166,111 @@ struct RealtimeAndSystemSpeechTests {
     static func main() async throws {
         let allowSandboxSpeechSkip = CommandLine.arguments.contains("--allow-sandbox-speech-skip")
         try verifySettingsMigrationAndURLs()
+        try await verifySonioxConfigurationAndStop()
+        verifySonioxTokenAssembly()
+        try await verifySonioxReconnect()
+        try await verifySonioxHeartbeatTimeout()
+        try await verifySonioxBufferLimit()
+        try await verifySonioxTerminology()
         try verifyLiveTranslate38NestedSchema()
+        try verifyVisionBasics()
+        try await verifyVisionReconnect()
         try await verifyLiveTranslateModalitiesToggleAndGracefulStop()
         try await verifyAppModelLiveTranslateInitialAudioAndRestart()
         try await verifyLiveTranslateInterleavedPairing()
         try await verifyLiveTranslateModalityReconnectFallback()
+        try await verifyLiveTranslateRecovery()
+        try await verifyLiveTranslateStallAndReplay()
         try await verifyCloudASRStreamingKoreanAndReconnectHygiene()
         verifyCloudASRLocalSegmentation()
         try verifyStreamingAudioSegmenter()
         try verifyTwoStageRefinementAndTranslation()
         try await verifySystemSpeechSynthesis(allowSandboxSkip: allowSandboxSpeechSkip)
-        print("PASS: \(checks) realtime & system speech checks — LiveTranslate 3.8 schema/pairing/stop/modality, Qwen-Audio 3.1, macOS system speech, regressions")
+        print("PASS: \(checks) realtime & system speech checks — Soniox, LiveTranslate 3.8, Qwen-Audio 3.1, macOS system speech, regressions")
+    }
+
+    private static func verifyVisionBasics() throws {
+        let settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        check(!settings.visionAssistEnabled && settings.visionSensitivity == .slideChange && settings.visionTriggerMode == .smart && settings.visionIntervalSeconds == 2, "vision defaults migrate")
+        let config = LiveTranslateConfig(region: .beijing, workspaceID: "", targetLanguage: .english, audioEnabled: false, visionEnabled: true)
+        let session = LiveTranslateProtocol.sessionUpdatePayload(config: config)["session"] as! [String: Any]
+        check(session["input_modalities"] as? [String] == ["audio", "video"], "vision requests video input")
+        check(session["output_modalities"] as? [String] == ["text"], "vision does not enable spoken output")
+        let jpeg = Data([1, 2, 3])
+        check(LiveTranslateProtocol.appendImagePayload(jpeg)["image"] as? String == jpeg.base64EncodedString(), "image uses plain base64")
+        let base = [UInt8](repeating: 0, count: 2304)
+        var small = base; for i in 0..<50 { small[i] = 255 }
+        let now = Date(timeIntervalSince1970: 100)
+        var precise = ScreenFrameDiffer(sensitivity: .precise), slides = ScreenFrameDiffer(sensitivity: .slideChange), major = ScreenFrameDiffer(sensitivity: .majorChange)
+        check(precise.shouldSend(base, at: now) && slides.shouldSend(base, at: now) && major.shouldSend(base, at: now), "first frame sent")
+        check(!precise.shouldSend(small, at: now.addingTimeInterval(1)), "cooldown blocks changes")
+        check(precise.shouldSend(small, at: now.addingTimeInterval(2)), "precise detects local changes")
+        check(!slides.shouldSend(small, at: now.addingTimeInterval(2)) && !major.shouldSend(small, at: now.addingTimeInterval(2)), "small changes ignored")
+        let full = [UInt8](repeating: 255, count: 2304)
+        check(slides.shouldSend(full, at: now.addingTimeInterval(3)) && major.shouldSend(full, at: now.addingTimeInterval(3)), "full slide detected")
+        let context = CGContext(data: nil, width: 1920, height: 1080, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        context.setFillColor(CGColor(gray: 0.5, alpha: 1)); context.fill(CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        let encoded = ScreenVisionJPEG.encode(context.makeImage()!)!
+        check(encoded.count < 500 * 1024, "JPEG under size limit")
+        let source = CGImageSourceCreateWithData(encoded as CFData, nil)!
+        let image = CGImageSourceCreateImageAtIndex(source, 0, nil)!
+        check(image.height == 480 && image.width <= 854, "JPEG scaled to 480p")
+    }
+    @MainActor
+    private static func verifyVisionReconnect() async throws {
+        let first = MockWebSocketConnection(), second = MockWebSocketConnection()
+        for conn in [first, second] {
+            conn.onSend = { frame, socket in
+                if case .text(let text) = frame, text.contains("session.update") {
+                    socket.pushText(["type": "session.updated", "session": ["output_modalities": ["text"]]])
+                }
+            }
+            conn.pushText(["type": "session.created"])
+        }
+        let config = LiveTranslateConfig(region: .beijing, workspaceID: "", targetLanguage: .english, audioEnabled: false, visionEnabled: true)
+        let client = LiveTranslateClient(config: config, apiKey: "test", dialer: MockWebSocketDialer(connections: [first, second]), finishTimeoutSeconds: 0.01, reconnectDelayScale: 0.001, onAction: { _ in }, onError: { _, _ in })
+        func types(_ conn: MockWebSocketConnection) -> [String] {
+            conn.sentFrames.compactMap { frame in
+                guard case .text(let text) = frame, let data = text.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+                return object["type"] as? String
+            }
+        }
+        try await client.start(); try await Task.sleep(for: .milliseconds(30))
+        await client.sendImageJPEG(Data([4, 5, 6]))
+        try await Task.sleep(for: .milliseconds(20))
+        check(!types(first).contains("input_image_buffer.append"), "image waits for audio")
+        await client.sendPCM16k(Data(repeating: 0, count: 320))
+        try await Task.sleep(for: .milliseconds(40))
+        let one = types(first)
+        check(one.firstIndex(of: "input_audio_buffer.append")! < one.firstIndex(of: "input_image_buffer.append")!, "audio precedes image")
+        first.fail(BridgeError("disconnect")); try await Task.sleep(for: .milliseconds(80))
+        await client.sendPCM16k(Data(repeating: 0, count: 320)); try await Task.sleep(for: .milliseconds(80))
+        let two = types(second)
+        check(two.contains("input_audio_buffer.append") && two.contains("input_image_buffer.append"), "reconnect replays latest image")
+        check(two.firstIndex(of: "input_audio_buffer.append")! < two.firstIndex(of: "input_image_buffer.append")!, "replay follows audio")
+        await client.stop()
     }
 
     private static func verifySettingsMigrationAndURLs() throws {
         let legacyJSON = Data(#"{"mode":"线上会议","language":"ko-KR","targetLanguage":"zh-CN","recognitionEngine":"Whisper Medium KomixV2"}"#.utf8)
         let restored = try JSONDecoder().decode(AppSettings.self, from: legacyJSON)
         check(!restored.liveTranslateEnabled, "legacy settings keep LiveTranslate disabled by default")
+        let legacyEnabled = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"liveTranslateEnabled":true,"liveTranslateRegion":"ap-southeast-1","liveTranslateVoice":"Cherry","liveTranslateVoiceClone":true}"#.utf8))
+        let legacyDisabled = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"liveTranslateEnabled":false}"#.utf8))
+        check(legacyEnabled.liveTranslationProvider == .aliyun && legacyEnabled.liveTranslateEnabled,
+              "old enabled flag migrates to Aliyun")
+        check(legacyEnabled.liveTranslateRegion == .singapore && legacyEnabled.liveTranslateVoice == "Cherry" && legacyEnabled.liveTranslateVoiceClone,
+              "migration preserves Aliyun settings")
+        check(legacyDisabled.liveTranslationProvider == .off && !legacyDisabled.liveTranslateEnabled,
+              "old disabled flag migrates to off")
+        let explicitOff = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"liveTranslationProvider":"off","liveTranslateEnabled":true}"#.utf8))
+        check(explicitOff.liveTranslationProvider == .off, "new provider takes priority over old flag")
+        var soniox = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"liveTranslationProvider":"soniox","liveTranslateEnabled":false}"#.utf8))
+        soniox.liveTranslateEnabled = true
+        let roundTripped = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(soniox))
+        check(roundTripped.liveTranslationProvider == .soniox && roundTripped.liveTranslateEnabled, "Soniox survives encoding and compatibility setter")
+        soniox.liveTranslateEnabled = false
+        check(soniox.liveTranslationProvider == .off, "compatibility setter still turns integrated translation off")
         check(restored.liveTranslateRegion == .beijing, "default Aliyun region is Beijing")
         check(restored.recognitionEngine == .whisperTurbo, "removed KomixV2 migrates to Whisper Turbo")
         check(AppModel.skipsRecognition("MBC 뉴스 김성현입니다.", language: "ko-KR"), "filters Korean MBC news hallucination")
@@ -186,6 +301,272 @@ struct RealtimeAndSystemSpeechTests {
         } catch {
             checks += 1
         }
+    }
+
+    private static func socketJSON(_ frame: WebSocketFrame?) -> [String: Any]? {
+        guard case .text(let text) = frame else { return nil }
+        return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+    }
+
+    @MainActor
+    private static func waitForSocket(_ condition: () -> Bool, _ message: String) async throws {
+        for _ in 0..<150 {
+            if condition() { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        check(condition(), message)
+    }
+
+    @MainActor
+    private static func verifySonioxConfigurationAndStop() async throws {
+        let connection = MockWebSocketConnection()
+        let dialer = MockWebSocketDialer(connections: [connection])
+        let longTerms = (0..<100).map { "\($0) " + String(repeating: "术", count: 36) + #" "/""# }
+        let config = SonioxRealtimeConfig(targetLanguage: .traditionalChinese, terms: ["Custom term", "custom term"] + longTerms)
+        let actions = SendableBox<LiveTranslateAction>()
+        let client = SonioxRealtimeClient(config: config, apiKey: " test-soniox-key ", dialer: dialer,
+                                          finishTimeout: 0.8, onAction: { actions.append($0) }, onError: { _, _ in })
+        try await client.start()
+        let request = dialer.requests.first
+        let payload = socketJSON(connection.sentFrames.first)
+        check(request?.url == SonioxRealtimeProtocol.endpoint && request?.value(forHTTPHeaderField: "Authorization") == "Bearer test-soniox-key",
+              "Soniox configuration uses Bearer auth on the WebSocket request")
+        check(payload?["model"] as? String == "stt-rt-v6" && payload?["api_key"] == nil, "Soniox first frame omits the key")
+        check(payload?["audio_format"] as? String == "pcm_s16le" && payload?["sample_rate"] as? Int == 16000 &&
+              payload?["num_channels"] as? Int == 1, "Soniox audio format is 16kHz mono PCM")
+        check(payload?["enable_endpoint_detection"] as? Bool == true && payload?["enable_reconnect"] as? Bool == true,
+              "Soniox enables endpoint detection and reconnect")
+        check(payload?["translation"] as? [String: String] == ["type": "one_way", "target_language": "zh"],
+              "Soniox one-way translation uses the target speech code")
+        let context = payload?["context"] as? [String: [String]] ?? [:]
+        let terms = context["terms"] ?? []
+        let contextBytes = try JSONSerialization.data(withJSONObject: context).count
+        check(terms.first == "Custom term" && !terms.contains("custom term") && terms.count > 1 &&
+              terms.count < 100 && contextBytes <= 4096, "Soniox keeps priority and caps the encoded context budget")
+        let manyTerms = SonioxRealtimeConfig(targetLanguage: .japanese, terms: (0..<120).map { "term-\($0)" })
+        let many = try SonioxRealtimeProtocol.configuration(manyTerms)
+        let manyContext = socketJSON(.text(many))?["context"] as? [String: [String]]
+        check(manyContext?["terms"]?.count == 100 && manyContext?["terms"]?.last == "term-99", "Soniox caps terms at 100")
+        let withoutTerms = try SonioxRealtimeProtocol.configuration(.init(targetLanguage: .french))
+        check(socketJSON(.text(withoutTerms))?["context"] == nil, "Soniox omits empty context")
+
+        let pcm = Data(repeating: 42, count: 6400)
+        await client.sendPCM16k(pcm)
+        let stopped = AtomicFlag()
+        let stop = Task { await client.stop(); stopped.set() }
+        try await waitForSocket({ connection.sentFrames.contains(.text("")) }, "Soniox sends the empty text frame")
+        check(connection.sentFrames.dropFirst() == [.data(Data(pcm.prefix(3200))), .data(Data(pcm.suffix(3200))), .text("")],
+              "Soniox drains binary PCM and then sends the empty text frame")
+        connection.pushText(["finished": false, "tokens": [["text": "Tail", "is_final": true, "translation_status": "original"]]])
+        try await waitForSocket({ actions.values.count == 1 }, "Soniox reads response frames while finishing")
+        check(!connection.closed && !stopped.isSet, "Soniox keeps the connection open until finished")
+        connection.pushText(["finished": true, "tokens": [["text": "会议结束", "is_final": true, "translation_status": "translation"]]])
+        await stop.value
+        check(connection.closed && actions.values.contains {
+            if case .commit(_, _, "Tail", "會議結束") = $0 { return true }
+            return false
+        }, "Soniox commits the final tail and closes after finished")
+    }
+
+    private static func verifySonioxTokenAssembly() {
+        func token(_ text: String, _ status: String? = nil, final: Bool = true) -> SonioxToken {
+            SonioxToken(text: text, isFinal: final, translationStatus: status)
+        }
+        let end = token("<end>")
+        let time = Date(timeIntervalSince1970: 100)
+        var assembler = SonioxTurnAssembler(targetLanguage: .traditionalChinese)
+        let first = assembler.consume([token("Good", "original"), token(" day", "original", final: false),
+                                       token("你好", "translation", final: false)], now: time)
+        guard case .draft(let id, time, "Good day", "你好") = first.first else {
+            fatalError("FAIL: Soniox joins final tokens and the provisional tail")
+        }
+        let revised = assembler.consume([token(" morning", "original", final: false),
+                                         token("早安", "translation", final: false), token("<end>", final: false)])
+        check(revised == [.draft(id: id, date: time, original: "Good morning", translated: "早安")],
+              "Soniox replaces both non-final tails and ignores non-final boundaries")
+        let atBoundary = assembler.consume([token(" morning.", "original"), end])
+        check(atBoundary == [.draft(id: id, date: time, original: "Good morning.", translated: "")],
+              "Soniox waits for translation after the source endpoint")
+        let late = assembler.consume([token("早安，", "translation"), token("朋友", "translation", final: false)])
+        check(late == [.draft(id: id, date: time, original: "Good morning.", translated: "早安，朋友")],
+              "Soniox holds a final translation prefix while the remaining tail is provisional")
+        let complete = assembler.consume([token("大家好。", "translation")])
+        check(complete == [.commit(id: id, date: time, original: "Good morning.", translated: "早安，大家好。")],
+              "Soniox pairs the late complete translation with the original turn")
+
+        let noTranslation = assembler.consume([token("会议开始。", "none"), end])
+        check(noTranslation.contains {
+            if case .commit(_, _, "會議開始。", "") = $0 { return true }
+            return false
+        }, "Soniox immediately commits only the original when all tokens are none")
+
+        _ = assembler.consume([token("Translated later.", "original"), end])
+        let whileWaiting = assembler.consume([token("本来就是中文。", "none"), end])
+        check(whileWaiting.contains {
+            if case .commit(_, _, "本來就是中文。", "") = $0 { return true }
+            return false
+        }, "Soniox commits an already-target-language segment while the previous translation is pending")
+        let afterNone = assembler.consume([token("译文来了。", "translation")])
+        check(afterNone.contains {
+            if case .commit(_, _, "Translated later.", "譯文來了。") = $0 { return true }
+            return false
+        }, "Soniox keeps the preceding translation paired across a same-language segment")
+
+        let adjacent = assembler.consume([token("One.", "original"), end, token("Two.", "original"), end])
+        check(adjacent.contains {
+            if case .draft(_, _, "One. Two.", "") = $0 { return true }
+            return false
+        }, "Soniox merges adjacent source segments with ambiguous translation boundaries")
+        let one = assembler.consume([token("第一句。", "translation")])
+        check(one.allSatisfy { if case .commit = $0 { return false }; return true },
+              "Soniox leaves two ambiguous endpoints open when only one translation has arrived")
+        let merged = assembler.consume([token(" 第二句。", "translation")], finished: true)
+        check(merged.contains {
+            if case .commit(_, _, "One. Two.", "第一句。 第二句。") = $0 { return true }
+            return false
+        }, "Soniox flushes both late translations in one caption on finished")
+
+        let distinct = assembler.consume([
+            token("First.", "original"), token("第一句。", "translation"), end,
+            token("Second.", "original"), token("第二句。", "translation"), end
+        ])
+        check(distinct.count == 2 && distinct.allSatisfy { if case .commit = $0 { return true }; return false },
+              "Soniox preserves clear boundaries within a single response")
+        let tail = assembler.consume([token("Last phrase", "original"), token("最后一句", "translation")], finished: true)
+        check(tail.contains {
+            if case .commit(_, _, "Last phrase", "最後一句") = $0 { return true }
+            return false
+        }, "Soniox flushes a confirmed tail without an endpoint")
+    }
+
+    @MainActor
+    private static func verifySonioxReconnect() async throws {
+        let first = MockWebSocketConnection()
+        let second = MockWebSocketConnection()
+        let dialer = MockWebSocketDialer(connections: [first, second])
+        let actions = SendableBox<LiveTranslateAction>()
+        let reconnectURL = "wss://stt-rt.soniox.com/transcribe-websocket?reconnect=true&r=test"
+        let pcmA = Data(repeating: 1, count: 3200)
+        let pcmB = Data(repeating: 2, count: 3200)
+        let pcmC = Data(repeating: 3, count: 3200)
+        first.onSend = { frame, socket in
+            if frame == .data(pcmB) { socket.failBinarySend = true }
+        }
+        second.onSend = { frame, socket in
+            if frame == .text("") { socket.pushText(["seq": 3, "finished": true]) }
+        }
+        let client = SonioxRealtimeClient(config: .init(targetLanguage: .french), apiKey: "test-soniox-key",
+                                          dialer: dialer, finishTimeout: 0.8, reconnectDelayScale: 0.03,
+                                          onAction: { actions.append($0) }, onError: { _, _ in })
+        try await client.start()
+        first.pushText(["type": "reconnect", "reconnect_token": "token-1", "reconnect_url": reconnectURL])
+        first.pushText(["seq": 1, "tokens": [
+            ["text": "Hi", "is_final": true, "translation_status": "original"], ["text": "<end>", "is_final": true]
+        ]])
+        try await waitForSocket({ !actions.values.isEmpty }, "Soniox receives the first sequenced result")
+        await client.sendPCM16k(pcmA)
+        await client.sendPCM16k(pcmB)
+        try await waitForSocket({ !second.sentFrames.isEmpty }, "Soniox reconnects after binary send failure")
+        await client.sendPCM16k(pcmC)
+        check(first.closed && dialer.requests.last?.url?.absoluteString == reconnectURL &&
+              dialer.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer test-soniox-key",
+              "Soniox uses the server's resume URL and Bearer auth")
+        check(second.sentFrames.count == 1 && socketJSON(second.sentFrames.first)?["type"] as? String == "reconnect" &&
+              socketJSON(second.sentFrames.first)?["reconnect_token"] as? String == "token-1" &&
+              socketJSON(second.sentFrames.first)?["last_seq"] as? Int == 1,
+              "Soniox waits for reconnected with the latest response sequence")
+        first.pushText(["seq": 99, "finished": true])
+        second.pushText(["type": "reconnected", "reconnect_token": "token-2", "last_request": 1])
+        second.pushText(["seq": 1, "tokens": [["text": "duplicate", "is_final": true, "translation_status": "original"]]])
+        second.pushText(["seq": 2, "tokens": [["text": "Salut", "is_final": true, "translation_status": "translation"]]])
+        try await waitForSocket({ second.sentFrames.contains(.data(pcmC)) }, "Soniox resumes sending buffered PCM")
+        check(second.sentFrames.dropFirst() == [.data(pcmB), .data(pcmC)],
+              "Soniox resends only audio after the server acknowledgement, in order")
+        await client.stop()
+        let commits = actions.values.filter { if case .commit = $0 { return true }; return false }
+        check(commits.count == 1 && commits.contains {
+            if case .commit(_, _, "Hi", "Salut") = $0 { return true }
+            return false
+        }, "Soniox resumes the unfinished caption and ignores stale or replayed results")
+    }
+
+    @MainActor
+    private static func verifySonioxHeartbeatTimeout() async throws {
+        let first = MockWebSocketConnection()
+        let second = MockWebSocketConnection()
+        let dialer = MockWebSocketDialer(connections: [first, second])
+        second.onSend = { frame, socket in
+            if let message = socketJSON(frame), message["type"] as? String == "ping", let id = message["id"] {
+                socket.pushText(["type": "pong", "id": id])
+            }
+        }
+        let client = SonioxRealtimeClient(config: .init(targetLanguage: .english), apiKey: "test-soniox-key",
+                                          dialer: dialer, heartbeatInterval: 0.03, finishTimeout: 0.1,
+                                          reconnectDelayScale: 0.01, onAction: { _ in }, onError: { _, _ in })
+        try await client.start()
+        try await waitForSocket({ !second.sentFrames.isEmpty }, "Soniox reconnects after heartbeat timeout without audio")
+        let pings = first.sentFrames.compactMap { socketJSON($0) }.filter { $0["type"] as? String == "ping" }
+        check(pings.count == 2 && first.closed && pings[0]["id"] as? Int != pings[1]["id"] as? Int,
+              "Soniox sends numbered JSON pings and reconnects after two consecutive misses")
+        await client.stop()
+        check(second.closed && second.sentFrames.contains(.text("")) && dialer.requests.count == 2,
+              "Soniox closes after the bounded finish timeout and matching pongs prevent reconnects")
+    }
+
+    private static func verifySonioxTerminology() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tingqiao-soniox-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let domains = [TermDomain(id: "science", cues: [:]), TermDomain(id: "law", cues: [:])]
+        func term(_ id: String, _ domain: String, _ english: String, _ chinese: String) -> ProfessionalTerm {
+            ProfessionalTerm(id: id, domain: domain, kind: .fixed,
+                             forms: ["en": .init(preferred: english), "zh-CN": .init(preferred: chinese)])
+        }
+        let builtIn = TermLibrary(version: 1, domains: domains, entries: [
+            term("builtin", "science", "Built-in", "内置词"), term("other", "law", "Contract", "合同")
+        ])
+        let builtInURL = root.appendingPathComponent("builtin.json")
+        try JSONEncoder().encode(builtIn).write(to: builtInURL)
+        let custom = TermLibrary(version: 1, domains: domains, entries: [
+            term("custom", "science", "Custom term", "自定义词"), term("duplicate", "science", "CUSTOM TERM", "新词")
+        ])
+        let customURL = root.appendingPathComponent("custom.json")
+        try JSONEncoder().encode(custom).write(to: customURL)
+        let service = TerminologyService(root: root, bundledURL: builtInURL, bundledWikidataURL: nil)
+        _ = try await service.importLibrary(customURL)
+        let selected = await service.realtimeTerms(selectedDomains: ["science"])
+        let noDomains = await service.realtimeTerms(selectedDomains: [])
+        check(selected == ["Custom term", "自定义词", "新词", "Built-in", "内置词"],
+              "Soniox terminology filters selected domains, deduplicates, and prioritizes custom terms")
+        check(noDomains.isEmpty, "Soniox terminology omits unselected domains")
+    }
+
+    @MainActor
+    private static func verifySonioxBufferLimit() async throws {
+        let first = MockWebSocketConnection()
+        let second = MockWebSocketConnection()
+        second.onSend = { frame, socket in
+            if frame == .text("") { socket.pushText(["finished": true]) }
+        }
+        let dialer = MockWebSocketDialer(connections: [first, second])
+        let client = SonioxRealtimeClient(config: .init(targetLanguage: .english), apiKey: "test-soniox-key",
+                                          dialer: dialer, finishTimeout: 0.5, catchUpDelay: 0,
+                                          reconnectDelayScale: 0.2, onAction: { _ in }, onError: { _, _ in })
+        try await client.start()
+        first.fail(BridgeError("test disconnect"))
+        try await waitForSocket({ first.closed }, "Soniox invalidates the failed connection")
+        let secondOfAudio = 16000 * 2
+        let oldPCM = Data(repeating: 10, count: secondOfAudio)
+        let recentPCM = Data(repeating: 20, count: 15 * secondOfAudio)
+        await client.sendPCM16k(oldPCM + recentPCM)
+        try await waitForSocket({ !second.sentFrames.isEmpty }, "Soniox starts a fresh stream when no resume token is available")
+        await client.stop()
+        let chunks = second.sentFrames.compactMap { frame -> Data? in
+            if case .data(let pcm) = frame { return pcm }
+            return nil
+        }
+        check(chunks.allSatisfy { $0.count <= 3200 } && chunks.reduce(into: Data(), { $0.append($1) }) == recentPCM,
+              "Soniox replays the latest 15 seconds in ordered binary chunks")
     }
 
     private static func verifyLiveTranslate38NestedSchema() throws {
@@ -641,6 +1022,143 @@ struct RealtimeAndSystemSpeechTests {
         check(statuses.values.contains { $0.contains("重连") }, "user notified of modality reconnect")
 
         await client.stop()
+    }
+
+    @MainActor
+    private static func verifyLiveTranslateRecovery() async throws {
+        let config = LiveTranslateConfig(region: .beijing, workspaceID: "", targetLanguage: .simplifiedChinese, audioEnabled: false)
+        func handshake(_ conn: MockWebSocketConnection) {
+            conn.onSend = { frame, socket in
+                guard case .text(let text) = frame, text.contains("session.update") else { return }
+                socket.pushText(["type": "session.updated", "session": ["output_modalities": ["text"]]])
+            }
+            conn.pushText(["type": "session.created"])
+        }
+        func make(_ dialer: MockWebSocketDialer, heartbeat: Double = 10, pong: Double = 0.02, stall: Double = 10, delay: Double = 0.001) -> LiveTranslateClient {
+            LiveTranslateClient(config: config, apiKey: "test-key", dialer: dialer, finishTimeoutSeconds: 0.01,
+                heartbeatIntervalSeconds: heartbeat, pongTimeoutSeconds: pong, speechStallTimeoutSeconds: stall,
+                catchUpChunkDelaySeconds: delay, reconnectDelayScale: 0.001, onAction: { _ in }, onError: { _, _ in })
+        }
+        check((1...5).map { LiveTranslateClient.reconnectDelay(attempt: $0) } == [1, 2, 4, 8, 10], "reconnect delay staircase")
+        let p1 = MockWebSocketConnection(), p2 = MockWebSocketConnection()
+        p1.pingDelay = 0.2
+        let pc = make(MockWebSocketDialer(connections: [p1, p2]), heartbeat: 0.04, pong: 0.03)
+        handshake(p1); try await pc.start()
+        try await Task.sleep(for: .milliseconds(85))
+        check(!p1.closed, "one missed pong does not reconnect")
+        try await Task.sleep(for: .milliseconds(80))
+        check(p1.closed, "two missed pongs reconnect")
+        await pc.stop()
+
+        let s1 = MockWebSocketConnection(), s2 = MockWebSocketConnection()
+        let sc = make(MockWebSocketDialer(connections: [s1, s2]), stall: 0.12)
+        handshake(s1); try await sc.start(); try await Task.sleep(for: .milliseconds(20))
+        let voice = Data(repeating: 16, count: 3200)
+        for _ in 0..<7 {
+            await sc.sendPCM16k(voice)
+            s1.pushText(["type": "response.text.delta", "delta": "a"])
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        check(!s1.closed, "deltas keep long speech alive")
+        for _ in 0..<7 { await sc.sendPCM16k(voice); try await Task.sleep(for: .milliseconds(30)) }
+        check(s1.closed, "continuous speech with no server events reconnects")
+        await sc.stop()
+
+        let f1 = MockWebSocketConnection(), f2 = MockWebSocketConnection()
+        let fc = make(MockWebSocketDialer(connections: [f1, f2]), delay: 0.01)
+        handshake(f1); try await fc.start(); try await Task.sleep(for: .milliseconds(20))
+        f1.failAudioSend = true
+        await fc.sendPCM16k(Data(repeating: 1, count: 6400))
+        try await Task.sleep(for: .milliseconds(30))
+        check(f1.closed, "send failure immediately closes connection")
+        await fc.sendPCM16k(Data(repeating: 2, count: 16_000 * 2 * 16))
+        handshake(f2)
+        try await Task.sleep(for: .milliseconds(100))
+        let frames = f2.sentFrames.compactMap { frame -> [String: Any]? in
+            guard case .text(let text) = frame, let data = text.data(using: .utf8) else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+        check(frames.first?["type"] as? String == "session.update", "configuration restored before audio")
+        let audio = frames.compactMap { ($0["audio"] as? String).flatMap { Data(base64Encoded: $0) } }
+        check(!audio.isEmpty && audio.allSatisfy { $0.count <= 3200 }, "buffer sent in small chunks")
+        check(audio.count < 20, "catch-up is paced")
+        check(LiveTranslateClient.maxBufferedAudioBytes == 480_000, "buffer limit is fifteen seconds")
+        f1.fail(BridgeError("late old error"))
+        try await Task.sleep(for: .milliseconds(20))
+        check(!f2.closed, "old connection error ignored")
+        await fc.stop()
+    }
+
+    @MainActor
+    private static func verifyLiveTranslateStallAndReplay() async throws {
+        let config = LiveTranslateConfig(region: .beijing, workspaceID: "", targetLanguage: .simplifiedChinese, audioEnabled: false)
+        let voice = Data(repeating: 16, count: 3200)
+        let silence = Data(repeating: 0, count: 3200)
+        func handshake(_ conn: MockWebSocketConnection) {
+            conn.onSend = { frame, socket in
+                if case .text(let text) = frame, text.contains("session.update") {
+                    socket.pushText(["type": "session.updated", "session": ["output_modalities": ["text"]]])
+                }
+            }
+            conn.pushText(["type": "session.created"])
+        }
+        func audio(_ conn: MockWebSocketConnection) -> Data {
+            conn.sentFrames.reduce(into: Data()) { result, frame in
+                guard case .text(let text) = frame, let bytes = text.data(using: .utf8),
+                      let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                      let encoded = object["audio"] as? String, let pcm = Data(base64Encoded: encoded) else { return }
+                result.append(pcm)
+            }
+        }
+        func make(_ connections: [MockWebSocketConnection], stall: Double = 0.35, reset: Double = 0.25) -> LiveTranslateClient {
+            LiveTranslateClient(config: config, apiKey: "test-key", dialer: MockWebSocketDialer(connections: connections),
+                finishTimeoutSeconds: 0.01, heartbeatIntervalSeconds: 0.05, pongTimeoutSeconds: 0.02,
+                speechStallTimeoutSeconds: stall, catchUpChunkDelaySeconds: 0.001, reconnectDelayScale: 0.001,
+                silenceResetSeconds: reset, minSpeechSecondsForStall: 0.2, onAction: { _ in }, onError: { _, _ in })
+        }
+
+        let first = MockWebSocketConnection(), second = MockWebSocketConnection()
+        handshake(first)
+        let client = make([first, second], stall: 0.65, reset: 0.55)
+        try await client.start(); try await Task.sleep(for: .milliseconds(30))
+        await client.sendPCM16k(voice)
+        for _ in 0..<2 {
+            try await Task.sleep(for: .milliseconds(210))
+            await client.sendPCM16k(silence)
+            await client.sendPCM16k(voice)
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        check(first.closed && first.pingCount > 0, "short breathing pauses and successful pongs do not hide stalled speech")
+        check(audio(first) == voice + silence + voice + silence + voice, "all original audio was sent before reconnect")
+        check(audio(second).isEmpty, "replay waits for session confirmation")
+        handshake(second); try await Task.sleep(for: .milliseconds(120))
+        check(audio(second) == audio(first), "unacknowledged sent audio is replayed in order")
+        await client.stop()
+
+        let quiet = MockWebSocketConnection(), unused = MockWebSocketConnection()
+        handshake(quiet)
+        let qc = make([quiet, unused], stall: 0.45, reset: 0.15)
+        try await qc.start(); try await Task.sleep(for: .milliseconds(30))
+        await qc.sendPCM16k(voice); await qc.sendPCM16k(voice)
+        try await Task.sleep(for: .milliseconds(180)); await qc.sendPCM16k(silence)
+        try await Task.sleep(for: .milliseconds(350))
+        check(!quiet.closed, "long silence resets speech stall detection")
+        await qc.stop()
+
+        for event in ["response.text.delta", "conversation.item.input_audio_transcription.completed"] {
+            let acknowledged = MockWebSocketConnection(), replacement = MockWebSocketConnection()
+            handshake(acknowledged)
+            let ac = make([acknowledged, replacement], stall: 2)
+            try await ac.start(); try await Task.sleep(for: .milliseconds(30))
+            await ac.sendPCM16k(voice); try await Task.sleep(for: .milliseconds(30))
+            acknowledged.pushText(["type": event, "delta": "ok", "transcript": "ok"])
+            try await Task.sleep(for: .milliseconds(30))
+            acknowledged.fail(BridgeError("disconnect"))
+            try await Task.sleep(for: .milliseconds(30)); handshake(replacement)
+            try await Task.sleep(for: .milliseconds(80))
+            check(audio(replacement).isEmpty, "\(event) acknowledges previously sent audio")
+            await ac.stop()
+        }
     }
 
     @MainActor

@@ -10,6 +10,7 @@ enum WebSocketFrame: Sendable, Equatable {
 protocol WebSocketConnection: AnyObject, Sendable {
     func send(_ frame: WebSocketFrame) async throws
     func receive() async throws -> WebSocketFrame
+    func ping() async throws
     func close(code: URLSessionWebSocketTask.CloseCode)
 }
 
@@ -39,6 +40,22 @@ final class URLSessionWebSocketConnection: WebSocketConnection, @unchecked Senda
             try await task.send(.string(string))
         case .data(let data):
             try await task.send(.data(data))
+        }
+    }
+
+    func ping() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let once = NSLock()
+            var resumed = false
+            task.sendPing { error in
+                once.lock()
+                let shouldResume = !resumed
+                resumed = true
+                once.unlock()
+                guard shouldResume else { return }
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            }
         }
     }
 
@@ -84,6 +101,7 @@ struct LiveTranslateConfig: Equatable, Sendable {
     var audioEnabled: Bool
     var voice: String = "Tina"
     var voiceClone: Bool = false
+    var visionEnabled: Bool = false
 }
 
 enum LiveTranslateServerEvent: Equatable, Sendable {
@@ -138,6 +156,7 @@ enum LiveTranslateProtocol {
                 "language": config.targetLanguage.speechCode
             ]
         ]
+        if config.visionEnabled { session["input_modalities"] = ["audio", "video"] }
         if config.audioEnabled {
             let voice = config.voiceClone ? "default" : (config.voice.isEmpty ? "Tina" : config.voice)
             audio["output"] = ["voice": voice]
@@ -158,6 +177,10 @@ enum LiveTranslateProtocol {
             "type": "input_audio_buffer.append",
             "audio": pcm16k.base64EncodedString()
         ]
+    }
+
+    static func appendImagePayload(_ jpegData: Data) -> [String: Any] {
+        ["type": "input_image_buffer.append", "image": jpegData.base64EncodedString()]
     }
 
     static func finishSessionPayload() -> [String: Any] {
@@ -587,263 +610,423 @@ struct LiveTranslateTurnCoordinator: Sendable {
     }
 }
 
+// Completes a ping timeout without waiting for an uncooperative transport to cancel.
+private final class PingRace: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var result: Bool?
+    func wait() async -> Bool {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if let result { lock.unlock(); continuation.resume(returning: result) }
+            else { self.continuation = continuation; lock.unlock() }
+        }
+    }
+    func resolve(_ value: Bool) {
+        lock.lock()
+        guard result == nil else { lock.unlock(); return }
+        result = value
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(returning: value)
+    }
+}
+
 actor LiveTranslateClient {
-    private static let maxBufferedAudioBytes = 16_000 * 2 * 6 // 6 seconds max buffer during handshake/reconnect
+    static let maxBufferedAudioBytes = 16_000 * 2 * 15
+    static func reconnectDelay(attempt: Int) -> Int { min(10, 1 << min(max(0, attempt - 1), 4)) }
 
     private var config: LiveTranslateConfig
     private let apiKey: String
     private let dialer: any WebSocketDialing
     private let modalityConfirmTimeoutSeconds: Double
     private let finishTimeoutSeconds: Double
+    private let heartbeatIntervalSeconds: Double
+    private let pongTimeoutSeconds: Double
+    private let maxMissedPongs: Int
+    private let speechStallTimeoutSeconds: Double
+    private let silenceResetSeconds: Double
+    private let minSpeechSecondsForStall: Double
+    private let catchUpChunkDelaySeconds: Double
+    private let reconnectDelayScale: Double
     private let onAction: @Sendable (LiveTranslateAction) -> Void
     private let onError: @Sendable (String, Bool) -> Void
-
     private var connection: (any WebSocketConnection)?
     private var coordinator: LiveTranslateTurnCoordinator
     private var receiveTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
+    private var watchdogTask: Task<Void, Never>?
+    private var flushTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
     private var modalityConfirmTask: Task<Void, Never>?
     private var finishContinuation: CheckedContinuation<Void, Never>?
     private var awaitingModalityConfirmation = false
     private var stopped = false
     private var finishing = false
     private var sessionReady = false
-    private var bufferedPCM: [Data] = []
-    private var bufferedBytes = 0
+    private var hasSentAudioOnConnection = false
+    private var latestImageJPEG: Data?
+    private var pendingImageJPEG: Data?
+    private var sendingImage = false
+    private var bufferedPCM = Data()
+    private var inFlightPCM: Data?
+    private var activeConnectionID: UInt64 = 0
     private var reconnectAttempt = 0
+    private var missedPongs = 0
+    private var activityGeneration: UInt64 = 0
+    private var unansweredSpeechStart: Date?
+    private var lastSpeechAt: Date?
+    private var cumulativeSpeechSeconds: Double = 0
+    private var unackedSentPCM: [(sentAt: Date, pcm: Data)] = []
+    private var unackedBytes = 0
+    private var lastServerMessage = Date()
 
     init(config: LiveTranslateConfig, apiKey: String, dialer: any WebSocketDialing = URLSessionWebSocketDialer(),
-         initialAudioEpoch: Int = 0,
-         modalityConfirmTimeoutSeconds: Double = 3.0,
-         finishTimeoutSeconds: Double = 3.5,
+         initialAudioEpoch: Int = 0, modalityConfirmTimeoutSeconds: Double = 3.0,
+         finishTimeoutSeconds: Double = 3.5, heartbeatIntervalSeconds: Double = 6.0,
+         pongTimeoutSeconds: Double = 4.0, maxMissedPongs: Int = 2,
+         speechStallTimeoutSeconds: Double = 8.0, catchUpChunkDelaySeconds: Double = 0.045,
+         reconnectDelayScale: Double = 1.0, silenceResetSeconds: Double = 3.0,
+         minSpeechSecondsForStall: Double? = nil,
          onAction: @escaping @Sendable (LiveTranslateAction) -> Void,
          onError: @escaping @Sendable (String, Bool) -> Void) {
-        self.config = config
-        self.apiKey = apiKey
-        self.dialer = dialer
+        self.config = config; self.apiKey = apiKey; self.dialer = dialer
         self.modalityConfirmTimeoutSeconds = modalityConfirmTimeoutSeconds
         self.finishTimeoutSeconds = finishTimeoutSeconds
-        self.coordinator = LiveTranslateTurnCoordinator(audioEnabled: config.audioEnabled,
-                                                        confirmedAudioEnabled: false,
-                                                        initialAudioEpoch: initialAudioEpoch)
-        self.onAction = onAction
-        self.onError = onError
+        self.heartbeatIntervalSeconds = heartbeatIntervalSeconds; self.pongTimeoutSeconds = pongTimeoutSeconds
+        self.maxMissedPongs = max(1, maxMissedPongs); self.speechStallTimeoutSeconds = speechStallTimeoutSeconds
+        self.silenceResetSeconds = silenceResetSeconds
+        self.minSpeechSecondsForStall = minSpeechSecondsForStall ?? min(2.5, speechStallTimeoutSeconds * 0.4)
+        self.catchUpChunkDelaySeconds = catchUpChunkDelaySeconds; self.reconnectDelayScale = reconnectDelayScale
+        self.coordinator = LiveTranslateTurnCoordinator(audioEnabled: config.audioEnabled, confirmedAudioEnabled: false, initialAudioEpoch: initialAudioEpoch)
+        self.onAction = onAction; self.onError = onError
     }
 
-    func start() async throws {
-        stopped = false
-        finishing = false
-        try await openConnection()
+    private static func sleep(_ seconds: Double) async throws {
+        try await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
     }
+    func start() async throws { stopped = false; finishing = false; try await openConnection() }
 
     func sendPCM16k(_ pcm: Data) async {
         guard !stopped, !finishing, !pcm.isEmpty else { return }
-        if sessionReady, let connection {
-            do {
-                let text = try LiveTranslateProtocol.encodeJSON(LiveTranslateProtocol.appendAudioPayload(pcm))
-                try await connection.send(.text(text))
-                return
-            } catch {
-                // Fall through to buffer and let receive loop handle reconnect
+        if sessionReady {
+            let now = Date()
+            if Self.hasSpeech(pcm) {
+                if unansweredSpeechStart == nil { unansweredSpeechStart = now }
+                lastSpeechAt = now
+                cumulativeSpeechSeconds += Double(pcm.count) / 32000.0
+            } else if let last = lastSpeechAt, now.timeIntervalSince(last) >= silenceResetSeconds {
+                resetSpeechStall()
             }
         }
         bufferedPCM.append(pcm)
-        bufferedBytes += pcm.count
-        while bufferedBytes > Self.maxBufferedAudioBytes, !bufferedPCM.isEmpty {
-            bufferedBytes -= bufferedPCM.removeFirst().count
+        trimBuffer()
+        startFlush()
+    }
+    private func resetSpeechStall() {
+        unansweredSpeechStart = nil; lastSpeechAt = nil; cumulativeSpeechSeconds = 0
+    }
+    private static func hasSpeech(_ pcm: Data) -> Bool {
+        let bytes = [UInt8](pcm); guard bytes.count >= 2 else { return false }
+        var sum = 0.0; var count = 0
+        for i in stride(from: 0, to: bytes.count - 1, by: 2) {
+            let sample = Int16(bitPattern: UInt16(bytes[i]) | (UInt16(bytes[i + 1]) << 8))
+            sum += Double(sample) * Double(sample); count += 1
         }
+        return sqrt(sum / Double(count)) > 300
+    }
+    private func trimBuffer() {
+        let limit = Self.maxBufferedAudioBytes - (inFlightPCM?.count ?? 0)
+        if bufferedPCM.count > limit { bufferedPCM.removeFirst(bufferedPCM.count - limit) }
+    }
+    private func startFlush() {
+        guard sessionReady, flushTask == nil, let conn = connection, !bufferedPCM.isEmpty else { return }
+        let id = activeConnectionID
+        flushTask = Task { [weak self] in await self?.flushBufferedAudio(on: conn, id: id) }
+    }
+    private func flushBufferedAudio(on conn: any WebSocketConnection, id: UInt64) async {
+        while id == activeConnectionID && sessionReady && !Task.isCancelled && !bufferedPCM.isEmpty {
+            let count = min(3200, bufferedPCM.count)
+            let chunk = Data(bufferedPCM.prefix(count))
+            bufferedPCM.removeFirst(count)
+            inFlightPCM = chunk
+            do {
+                let payload = try LiveTranslateProtocol.encodeJSON(LiveTranslateProtocol.appendAudioPayload(chunk))
+                try await conn.send(.text(payload))
+            } catch {
+                // The in-flight chunk has not been acknowledged by send; preserve it before newer audio.
+                guard id == activeConnectionID else { return }
+                inFlightPCM = nil
+                bufferedPCM.insert(contentsOf: chunk, at: bufferedPCM.startIndex); trimBuffer()
+                flushTask = nil; scheduleReconnect(id: id)
+                return
+            }
+            guard id == activeConnectionID, !Task.isCancelled else { return }
+            inFlightPCM = nil
+            if !hasSentAudioOnConnection {
+                hasSentAudioOnConnection = true
+                if pendingImageJPEG == nil { pendingImageJPEG = latestImageJPEG }
+                await flushImage()
+            }
+            do {
+                unackedSentPCM.append((sentAt: Date(), pcm: chunk))
+                unackedBytes += chunk.count
+                while unackedBytes > Self.maxBufferedAudioBytes {
+                    let excess = unackedBytes - Self.maxBufferedAudioBytes
+                    if unackedSentPCM[0].pcm.count <= excess {
+                        unackedBytes -= unackedSentPCM.removeFirst().pcm.count
+                    } else {
+                        unackedSentPCM[0].pcm.removeFirst(excess)
+                        unackedBytes -= excess
+                    }
+                }
+            }
+            if !bufferedPCM.isEmpty { try? await Self.sleep(catchUpChunkDelaySeconds) }
+        }
+        if id == activeConnectionID { flushTask = nil; startFlush() }
     }
 
+    func sendImageJPEG(_ jpeg: Data) async {
+        guard config.visionEnabled, !stopped, !finishing, !jpeg.isEmpty else { return }
+        latestImageJPEG = jpeg; pendingImageJPEG = jpeg
+        await flushImage()
+    }
+    private func flushImage() async {
+        guard config.visionEnabled, sessionReady, hasSentAudioOnConnection, !sendingImage,
+              let conn = connection, let jpeg = pendingImageJPEG else { return }
+        let id = activeConnectionID
+        pendingImageJPEG = nil; sendingImage = true
+        do {
+            let payload = try LiveTranslateProtocol.encodeJSON(LiveTranslateProtocol.appendImagePayload(jpeg))
+            try await conn.send(.text(payload))
+        } catch {
+            if id == activeConnectionID { sendingImage = false; scheduleReconnect(id: id) }
+            return
+        }
+        guard id == activeConnectionID else { return }
+        sendingImage = false
+        if pendingImageJPEG != nil { await flushImage() }
+    }
+    func setVisionEnabled(_ enabled: Bool) async {
+        guard config.visionEnabled != enabled else { return }
+        config.visionEnabled = enabled
+        if !enabled { latestImageJPEG = nil; pendingImageJPEG = nil }
+        guard !stopped, !finishing, sessionReady, let connection else { return }
+        let id = activeConnectionID
+        do {
+            let payload = try LiveTranslateProtocol.encodeJSON(sessionUpdatePayload())
+            try await connection.send(.text(payload))
+        } catch { if id == activeConnectionID { scheduleReconnect(id: id) } }
+    }
     func setAudioEnabled(_ enabled: Bool, audioEpoch: Int? = nil) async {
         config.audioEnabled = enabled
-        if let reset = coordinator.setAudioEnabled(enabled, audioEpoch: audioEpoch) {
-            onAction(reset)
-        }
-        guard !stopped, !finishing else { return }
-        guard let connection else { return }
+        if let reset = coordinator.setAudioEnabled(enabled, audioEpoch: audioEpoch) { onAction(reset) }
+        guard !stopped, !finishing, sessionReady, let connection else { return }
+        let id = activeConnectionID
         awaitingModalityConfirmation = true
-        scheduleModalityConfirmationWatchdog(expectedAudio: enabled)
+        scheduleModalityConfirmationWatchdog(expectedAudio: enabled, id: id)
         do {
-            let payload = try LiveTranslateProtocol.encodeJSON(LiveTranslateProtocol.sessionUpdatePayload(config: config))
+            let payload = try LiveTranslateProtocol.encodeJSON(sessionUpdatePayload())
             try await connection.send(.text(payload))
-        } catch {
-            modalityConfirmTask?.cancel()
-            modalityConfirmTask = nil
-            awaitingModalityConfirmation = false
-            await reconnectForModalityChange(expectedAudio: enabled)
-        }
+        } catch { if id == activeConnectionID { await reconnectForModalityChange(expectedAudio: enabled, id: id) } }
     }
+    private func sessionUpdatePayload() -> [String: Any] { LiveTranslateProtocol.sessionUpdatePayload(config: config) }
 
     func stop() async {
         guard !stopped else { return }
         finishing = true
-        modalityConfirmTask?.cancel()
-        modalityConfirmTask = nil
-        awaitingModalityConfirmation = false
-
-        if let conn = connection {
-            if sessionReady {
-                await flushBufferedAudio(on: conn)
-            }
-            if let finish = try? LiveTranslateProtocol.encodeJSON(LiveTranslateProtocol.finishSessionPayload()) {
-                try? await conn.send(.text(finish))
-                await waitForSessionFinished(timeoutSeconds: finishTimeoutSeconds)
-            }
+        latestImageJPEG = nil; pendingImageJPEG = nil
+        reconnectTask?.cancel(); heartbeatTask?.cancel(); watchdogTask?.cancel(); modalityConfirmTask?.cancel()
+        flushTask?.cancel(); flushTask = nil
+        if let conn = connection, let finish = try? LiveTranslateProtocol.encodeJSON(LiveTranslateProtocol.finishSessionPayload()) {
+            try? await conn.send(.text(finish))
+            await waitForSessionFinished(timeoutSeconds: finishTimeoutSeconds)
         }
-
-        stopped = true
-        sessionReady = false
-        bufferedPCM.removeAll()
-        bufferedBytes = 0
-        connection?.close(code: .normalClosure)
-        connection = nil
-        receiveTask?.cancel()
-        receiveTask = nil
-        for action in coordinator.flush() {
-            onAction(action)
-        }
+        stopped = true; sessionReady = false; bufferedPCM.removeAll()
+        unackedSentPCM.removeAll(); unackedBytes = 0
+        activeConnectionID &+= 1
+        connection?.close(code: .normalClosure); connection = nil
+        receiveTask?.cancel(); receiveTask = nil
+        for action in coordinator.flush() { onAction(action) }
     }
-
-    private func scheduleModalityConfirmationWatchdog(expectedAudio: Bool) {
+    private func scheduleModalityConfirmationWatchdog(expectedAudio: Bool, id: UInt64) {
         modalityConfirmTask?.cancel()
-        let timeout = modalityConfirmTimeoutSeconds
         modalityConfirmTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            try? await Self.sleep(self?.modalityConfirmTimeoutSeconds ?? 0)
             guard !Task.isCancelled, let self else { return }
-            await self.handleModalityConfirmationTimeout(expectedAudio: expectedAudio)
+            await self.handleModalityConfirmationTimeout(expectedAudio: expectedAudio, id: id)
         }
     }
-
-    private func handleModalityConfirmationTimeout(expectedAudio: Bool) async {
-        guard awaitingModalityConfirmation, !stopped, !finishing, config.audioEnabled == expectedAudio else { return }
-        awaitingModalityConfirmation = false
-        await reconnectForModalityChange(expectedAudio: expectedAudio)
+    private func handleModalityConfirmationTimeout(expectedAudio: Bool, id: UInt64) async {
+        guard id == activeConnectionID, awaitingModalityConfirmation, !stopped, !finishing, config.audioEnabled == expectedAudio else { return }
+        await reconnectForModalityChange(expectedAudio: expectedAudio, id: id)
     }
-
-    private func reconnectForModalityChange(expectedAudio: Bool) async {
-        guard !stopped, !finishing else { return }
+    private func reconnectForModalityChange(expectedAudio: Bool, id: UInt64) async {
+        guard id == activeConnectionID, !stopped, !finishing else { return }
         onAction(.status("云端未能在线更新播报模式，正在重连以应用\(expectedAudio ? "语音" : "仅文本")模式…"))
-        sessionReady = false
-        receiveTask?.cancel()
-        receiveTask = nil
-        connection?.close(code: .normalClosure)
-        connection = nil
-        do {
-            try await openConnection()
-        } catch {
-            onError("切换播报模式重连失败：\(Self.redactedMessage(error.localizedDescription))", true)
+        scheduleReconnect(id: id, immediate: true, replayUnacked: false)
+    }
+    private func cleanupConnection(replayUnacked: Bool = true) {
+        sessionReady = false; awaitingModalityConfirmation = false
+        hasSentAudioOnConnection = false; sendingImage = false
+        pendingImageJPEG = config.visionEnabled ? latestImageJPEG : nil
+        if let pending = inFlightPCM {
+            inFlightPCM = nil
+            bufferedPCM.insert(contentsOf: pending, at: bufferedPCM.startIndex); trimBuffer()
+        }
+        if replayUnacked && !stopped && !finishing {
+            var replay = Data()
+            for entry in unackedSentPCM { replay.append(entry.pcm) }
+            bufferedPCM.insert(contentsOf: replay, at: bufferedPCM.startIndex)
+            trimBuffer()
+        }
+        unackedSentPCM.removeAll(); unackedBytes = 0
+        receiveTask?.cancel(); receiveTask = nil
+        heartbeatTask?.cancel(); heartbeatTask = nil
+        watchdogTask?.cancel(); watchdogTask = nil
+        flushTask?.cancel(); flushTask = nil
+        modalityConfirmTask?.cancel(); modalityConfirmTask = nil
+        connection?.close(code: .goingAway); connection = nil
+        resetSpeechStall()
+    }
+    private func scheduleReconnect(id: UInt64, immediate: Bool = false, replayUnacked: Bool = true) {
+        guard id == activeConnectionID, !stopped, !finishing, reconnectTask == nil else { return }
+        cleanupConnection(replayUnacked: replayUnacked)
+        // Invalidate callbacks immediately, before the backoff begins.
+        activeConnectionID &+= 1
+        let generation = activeConnectionID
+        reconnectAttempt += 1
+        let delay = immediate ? 0 : Self.reconnectDelay(attempt: reconnectAttempt)
+        onError("实时翻译连接中断，\(delay) 秒后自动重连（第 \(reconnectAttempt) 次）…", true)
+        reconnectTask = Task { [weak self] in
+            guard let self else { return }
+            try? await Self.sleep(Double(delay) * self.reconnectDelayScale)
+            guard !Task.isCancelled else { return }
+            await self.reconnect(generation: generation)
         }
     }
-
+    private func reconnect(generation: UInt64) async {
+        guard generation == activeConnectionID, !stopped, !finishing else { return }
+        reconnectTask = nil
+        do { try await openConnection() }
+        catch {
+            guard generation == activeConnectionID else { return }
+            onError("实时翻译重连失败：\(Self.redactedMessage(error.localizedDescription))", true)
+            scheduleReconnect(id: generation)
+        }
+    }
     private func openConnection() async throws {
         let request = try LiveTranslateProtocol.makeRequest(config: config, apiKey: apiKey)
+        let generation = activeConnectionID
         let conn = try await dialer.connect(request: request)
-        connection = conn
-        sessionReady = false
-        receiveTask?.cancel()
-        receiveTask = Task { [weak self] in
-            await self?.receiveLoop(connection: conn)
+        guard generation == activeConnectionID, !stopped, !finishing else { conn.close(code: .goingAway); return }
+        activeConnectionID &+= 1
+        let id = activeConnectionID
+        connection = conn; sessionReady = false
+        receiveTask = Task { [weak self] in await self?.receiveLoop(connection: conn, id: id) }
+    }
+    private func startMonitoring(conn: any WebSocketConnection, id: UInt64) {
+        guard heartbeatTask == nil else { return }
+        lastServerMessage = Date(); missedPongs = 0
+        heartbeatTask = Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                try? await Self.sleep(self.heartbeatIntervalSeconds)
+                guard !Task.isCancelled else { return }
+                let generation = await self.currentActivity()
+                let race = PingRace()
+                Task { do { try await conn.ping(); race.resolve(true) } catch { race.resolve(false) } }
+                Task { try? await Self.sleep(self.pongTimeoutSeconds); race.resolve(false) }
+                let success = await race.wait()
+                guard !Task.isCancelled else { return }
+                if await self.recordPing(success: success, activity: generation, id: id) { return }
+            }
+        }
+        watchdogTask = Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                try? await Self.sleep(min(0.25, max(0.01, self.speechStallTimeoutSeconds / 4)))
+                guard !Task.isCancelled else { return }
+                if await self.checkSpeechStall(id: id) { return }
+            }
         }
     }
-
-    private func receiveLoop(connection conn: any WebSocketConnection) async {
+    private func currentActivity() -> UInt64 { activityGeneration }
+    private func recordPing(success: Bool, activity: UInt64, id: UInt64) -> Bool {
+        guard id == activeConnectionID, sessionReady else { return true }
+        if success { missedPongs = 0; activityGeneration &+= 1 }
+        else if activity == activityGeneration { missedPongs += 1 }
+        if missedPongs >= maxMissedPongs { scheduleReconnect(id: id); return true }
+        return false
+    }
+    private func checkSpeechStall(id: UInt64) -> Bool {
+        guard id == activeConnectionID, sessionReady else { return true }
+        let now = Date()
+        if let start = unansweredSpeechStart, cumulativeSpeechSeconds >= minSpeechSecondsForStall,
+           now.timeIntervalSince(max(start, lastServerMessage)) >= speechStallTimeoutSeconds {
+            scheduleReconnect(id: id); return true
+        }
+        return false
+    }
+    private func receiveLoop(connection conn: any WebSocketConnection, id: UInt64) async {
         var sentInitialUpdate = false
         while !Task.isCancelled && !stopped {
             do {
                 let frame = try await conn.receive()
-                guard case .text(let raw) = frame else { continue }
+                guard id == activeConnectionID, !Task.isCancelled else { return }
+                let raw: String
+                switch frame {
+                case .text(let text): raw = text
+                case .data(let data):
+                    guard !data.isEmpty else { continue }
+                    raw = String(data: data, encoding: .utf8) ?? " "
+                }
+                guard !raw.isEmpty else { continue }
                 let event = LiveTranslateProtocol.parseServerEvent(raw)
+                if case .ignored("invalid-json") = event { continue }
+                lastServerMessage = Date(); missedPongs = 0; activityGeneration &+= 1
+                resetSpeechStall()
+                switch event {
+                case .inputTranscriptionDelta, .inputTranscriptionCompleted, .responseTextDelta,
+                     .responseTextDone, .responseAudioTranscriptDelta, .responseAudioTranscriptDone,
+                     .responseAudioDelta, .responseAudioDone, .responseDone:
+                    unackedSentPCM.removeAll(); unackedBytes = 0
+                default: break
+                }
                 switch event {
                 case .sessionCreated:
                     sentInitialUpdate = true
-                    let payload = try LiveTranslateProtocol.encodeJSON(LiveTranslateProtocol.sessionUpdatePayload(config: config))
+                    let payload = try LiveTranslateProtocol.encodeJSON(sessionUpdatePayload())
                     try await conn.send(.text(payload))
                 case .sessionUpdated(let modalities):
-                    sessionReady = true
-                    reconnectAttempt = 0
-                    modalityConfirmTask?.cancel()
-                    modalityConfirmTask = nil
-                    let serverHasAudio = modalities.contains("audio")
-                    let expectedAudio = config.audioEnabled
-                    if !modalities.isEmpty {
-                        coordinator.setConfirmedAudioEnabled(serverHasAudio)
-                    } else {
-                        coordinator.setConfirmedAudioEnabled(expectedAudio)
-                    }
-                    let wasAwaiting = awaitingModalityConfirmation
-                    awaitingModalityConfirmation = false
+                    guard sentInitialUpdate else { continue }
+                    sessionReady = true; reconnectAttempt = 0
+                    modalityConfirmTask?.cancel(); modalityConfirmTask = nil
+                    let serverHasAudio = modalities.contains("audio"); let expectedAudio = config.audioEnabled
+                    coordinator.setConfirmedAudioEnabled(modalities.isEmpty ? expectedAudio : serverHasAudio)
+                    let wasAwaiting = awaitingModalityConfirmation; awaitingModalityConfirmation = false
                     if wasAwaiting && !modalities.isEmpty && serverHasAudio != expectedAudio {
-                        await reconnectForModalityChange(expectedAudio: expectedAudio)
-                        return
+                        await reconnectForModalityChange(expectedAudio: expectedAudio, id: id); return
                     }
-                    await flushBufferedAudio(on: conn)
+                    startMonitoring(conn: conn, id: id); startFlush()
                 case .sessionFinished:
                     for action in coordinator.flush() { onAction(action) }
-                    finishContinuation?.resume()
-                    finishContinuation = nil
-                    return
+                    finishContinuation?.resume(); finishContinuation = nil; return
                 case .error(let code, let message):
-                    if awaitingModalityConfirmation {
-                        modalityConfirmTask?.cancel()
-                        modalityConfirmTask = nil
-                        awaitingModalityConfirmation = false
-                        await reconnectForModalityChange(expectedAudio: config.audioEnabled)
-                        return
-                    }
+                    if awaitingModalityConfirmation { await reconnectForModalityChange(expectedAudio: config.audioEnabled, id: id); return }
                     let fatal = Self.isFatalError(code: code)
-                    let safeMessage = Self.redactedMessage(message)
-                    onError("阿里云实时翻译（\(code)）：\(safeMessage)", !fatal)
-                    if fatal {
-                        stopped = true
-                        finishContinuation?.resume()
-                        finishContinuation = nil
-                        conn.close(code: .normalClosure)
-                        return
-                    }
+                    onError("阿里云实时翻译（\(code)）：\(Self.redactedMessage(message))", !fatal)
+                    if fatal { stopped = true; cleanupConnection(); finishContinuation?.resume(); finishContinuation = nil; return }
                 default:
-                    if !sentInitialUpdate && !sessionReady {
-                        sessionReady = true
-                        await flushBufferedAudio(on: conn)
-                    }
-                    for action in coordinator.handle(event) {
-                        onAction(action)
-                    }
+                    for action in coordinator.handle(event) { onAction(action) }
                 }
-            } catch is CancellationError {
-                finishContinuation?.resume()
-                finishContinuation = nil
-                return
             } catch {
-                finishContinuation?.resume()
-                finishContinuation = nil
+                guard id == activeConnectionID, !Task.isCancelled else { return }
+                finishContinuation?.resume(); finishContinuation = nil
                 guard !stopped, !finishing else { return }
-                sessionReady = false
-                conn.close(code: .goingAway)
-                connection = nil
                 for action in coordinator.flush() { onAction(action) }
-                reconnectAttempt += 1
-                let delay = min(15, 1 + reconnectAttempt * 2)
-                onError("实时翻译连接中断，\(delay) 秒后自动重连（第 \(reconnectAttempt) 次）…", true)
-                try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
-                guard !stopped, !finishing, !Task.isCancelled else { return }
-                do {
-                    try await openConnection()
-                } catch {
-                    onError("实时翻译重连失败：\(Self.redactedMessage(error.localizedDescription))", true)
-                }
-                return
-            }
-        }
-    }
-
-    private func flushBufferedAudio(on conn: any WebSocketConnection) async {
-        guard !bufferedPCM.isEmpty else { return }
-        let chunks = bufferedPCM
-        bufferedPCM.removeAll(keepingCapacity: true)
-        bufferedBytes = 0
-        for chunk in chunks {
-            guard !stopped, sessionReady else { break }
-            if let text = try? LiveTranslateProtocol.encodeJSON(LiveTranslateProtocol.appendAudioPayload(chunk)) {
-                try? await conn.send(.text(text))
+                scheduleReconnect(id: id); return
             }
         }
     }

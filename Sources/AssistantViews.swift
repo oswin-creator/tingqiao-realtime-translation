@@ -46,35 +46,36 @@ struct AssistantButtons: View {
 
     private func actionButton(_ action: AssistantAction, fullWidth: Bool) -> some View {
         Button { model.askAssistant(action) } label: {
-            Label(action.title, systemImage: action.icon)
-                .font(.system(size: compact ? 11 : 12, weight: .semibold))
-                .lineLimit(1)
-                .fixedSize(horizontal: !fullWidth, vertical: true)
-                .frame(maxWidth: fullWidth ? .infinity : nil)
-                .padding(.horizontal, compact ? 8 : 6)
-                .padding(.vertical, compact ? 5 : 7)
-                .foregroundStyle(Palette.accent)
-                .background(Palette.accent.opacity((action == .answer ? 0.12 : 0.06) * surfaceOpacity), in: RoundedRectangle(cornerRadius: 8))
-        }.buttonStyle(.plain).disabled(model.assistantBusy)
-            .help(action == .answer ? "参考最近五分钟，逐个回答最近十五段里的问题" : "参考最近五分钟，解释最近十五段在讨论什么")
+            actionLabel(action, fullWidth: fullWidth)
+        }.buttonStyle(InteractiveButtonStyle(cornerRadius: 9)).disabled(model.assistantBusy)
+            .help(action == .answer ? "回答最近对话中的问题" : "解释最近的对话")
     }
 
     private func customButton(fullWidth: Bool) -> some View {
         Button { customState.showing.toggle() } label: {
-            Label(AssistantAction.custom.title, systemImage: AssistantAction.custom.icon)
-                .font(.system(size: compact ? 11 : 12, weight: .semibold))
-                .lineLimit(1)
-                .fixedSize(horizontal: !fullWidth, vertical: true)
-                .frame(maxWidth: fullWidth ? .infinity : nil)
-                .padding(.horizontal, compact ? 8 : 6)
-                .padding(.vertical, compact ? 5 : 7)
-                .foregroundStyle(Palette.accent)
-                .background(Palette.accent.opacity(0.06 * surfaceOpacity), in: RoundedRectangle(cornerRadius: 8))
-        }.buttonStyle(.plain).disabled(model.assistantBusy)
-            .help("自选最近多少分钟的会议内容，并输入你想问的问题")
+            actionLabel(.custom, fullWidth: fullWidth)
+        }.buttonStyle(InteractiveButtonStyle(cornerRadius: 9)).disabled(model.assistantBusy)
+            .help("选择参考范围并提问")
             .popover(isPresented: $customState.showing, arrowEdge: .top) {
                 customAskPopover
             }
+    }
+
+    private func actionLabel(_ action: AssistantAction, fullWidth: Bool) -> some View {
+        let emphasized = action == .answer || (action == .custom && customState.showing)
+        let title = action == .answer ? "回答问题" : action.title
+        return HStack(spacing: 5) {
+            Image(systemName: action.icon).font(.system(size: 11)).accessibilityHidden(true)
+            Text(title)
+        }
+            .font(.system(size: compact ? 11 : 12, weight: .medium))
+            .lineLimit(1).fixedSize(horizontal: !fullWidth, vertical: true)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .padding(.horizontal, 7).padding(.vertical, compact ? 5 : 7)
+            .foregroundStyle(emphasized ? Palette.accent : Palette.muted)
+            .background((emphasized ? Palette.accent.opacity(0.10) : Palette.canvas).opacity(surfaceOpacity),
+                        in: RoundedRectangle(cornerRadius: 9))
+            .animation(.easeOut(duration: 0.18), value: emphasized)
     }
 
     private var customAskPopover: some View {
@@ -88,7 +89,7 @@ struct AssistantButtons: View {
                 }.buttonStyle(.plain)
             }
             VStack(alignment: .leading, spacing: 7) {
-                Text("参考范围：距现在最近 \(customState.minutes) 分钟")
+                Text("参考最近 \(customState.minutes) 分钟")
                     .font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.muted)
                 HStack(spacing: 5) {
                     ForEach(presetMinutes, id: \.self) { m in
@@ -100,7 +101,8 @@ struct AssistantButtons: View {
                         .font(.system(size: 11, weight: customState.minutes == m ? .semibold : .regular))
                         .foregroundStyle(customState.minutes == m ? Palette.accent : Palette.muted)
                         .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(customState.minutes == m ? Palette.accent.opacity(0.12) : Palette.canvas, in: RoundedRectangle(cornerRadius: 6))
+                        .background(customState.minutes == m ? Palette.accent.opacity(0.10) : Palette.canvas, in: Capsule())
+                        .animation(.easeOut(duration: 0.18), value: customState.minutes)
                     }
                     Spacer(minLength: 4)
                     Stepper("", value: Binding(get: { customState.minutes }, set: {
@@ -109,7 +111,7 @@ struct AssistantButtons: View {
                     }), in: 1...180).labelsHidden().controlSize(.small)
                 }
             }
-            TextField("输入你想问的问题（例如：总结刚才的重点）", text: $customState.question)
+            TextField("输入问题", text: $customState.question)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 12))
                 .onSubmit { submitCustomQuestion() }
@@ -195,8 +197,9 @@ private struct AssistantReplyCard: View {
             }
         }
         .padding(compact ? 9 : 13)
-        .background(.white.opacity(surfaceOpacity), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.accent.opacity(0.18 * surfaceOpacity)))
+        .background(.white.opacity(surfaceOpacity), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Palette.line.opacity(surfaceOpacity), lineWidth: 0.75).allowsHitTesting(false))
+        .animation(.easeOut(duration: 0.18), value: cardState.showsReasoning)
     }
 
     private var replyText: some View {
@@ -227,8 +230,6 @@ struct AssistantSettingsView: View {
             SoftCard {
                 VStack(alignment: .leading, spacing: 16) {
                     Label("会议助手接口", systemImage: "bubble.left.and.bubble.right").font(.system(size: 17, weight: .semibold))
-                    Text("点击按钮时，助手参考最近五分钟的对话，回答或解释最近十五段内容。电脑和手机共用此接口。")
-                        .font(.system(size: 12)).foregroundStyle(Palette.muted)
                     Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
                         GridRow {
                             Text("API 地址")
@@ -246,8 +247,8 @@ struct AssistantSettingsView: View {
                                 if form.checkingKey {
                                     Text("正在检查已保存的密钥…").font(.system(size: 10)).foregroundStyle(Palette.muted)
                                 } else if form.savedAccount != nil && form.key.isEmpty {
-                                    Label("此接口的密钥已保存在钥匙串", systemImage: "checkmark.shield")
-                                        .font(.system(size: 10)).foregroundStyle(Palette.mint)
+                                    Label("密钥已保存", systemImage: "checkmark.shield")
+                                        .font(.system(size: 10)).foregroundStyle(Palette.muted)
                                 } else if !form.keyStatus.isEmpty {
                                     HStack {
                                         Text(form.keyStatus)

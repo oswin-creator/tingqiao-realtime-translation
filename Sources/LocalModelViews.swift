@@ -9,13 +9,9 @@ struct LocalModelControls: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Image(systemName: installed ? "checkmark.circle.fill" : "shippingbox")
-                    .foregroundStyle(installed ? Palette.mint : Palette.accent)
+                    .foregroundStyle(installed ? Palette.accent : Palette.muted)
                 Text(installed ? "已安装 · \(item.installedSize)" : busy ? (model.modelDownloadCanCancel ? "正在下载" : "正在准备") : "待下载 · \(item.downloadSize)")
                     .font(.system(size: 12, weight: .medium))
-                Spacer(minLength: 0)
-                Text("多语言")
-                    .font(.system(size: 10, weight: .medium)).foregroundStyle(Palette.accent)
-                    .padding(.horizontal, 9).padding(.vertical, 5).background(Palette.accent.opacity(0.07), in: Capsule())
             }
             Text(item.summary).font(.system(size: 12)).foregroundStyle(Palette.muted)
                 .fixedSize(horizontal: false, vertical: true).lineSpacing(3)
@@ -39,8 +35,8 @@ struct LocalModelControls: View {
                 Text("此模型用于韩语识别，请将原文语言选为韩语。")
                     .font(.system(size: 11)).foregroundStyle(Palette.accent).fixedSize(horizontal: false, vertical: true)
             }
-        }.padding(17).background(Palette.canvas.opacity(0.8), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Palette.line.opacity(0.7)))
+        }.padding(14).background(Palette.canvas.opacity(0.8), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Palette.line, lineWidth: 0.5).allowsHitTesting(false))
     }
     @ViewBuilder private var buttons: some View {
         if !installed {
