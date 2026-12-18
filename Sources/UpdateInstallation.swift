@@ -1,18 +1,41 @@
 import Foundation
 import Security
+import Darwin
 
 enum UpdateInstallation {
     static let identifier = "cn.tingqiao.bridge"
     enum Failure: LocalizedError {
-        case invalidBundle, signature, identity, notWritable
+        case invalidBundle, signature, identity, notWritable, timeout
         var errorDescription: String? {
             switch self {
             case .invalidBundle: return "安装包与听桥不匹配。"
             case .signature: return "安装包签名校验未通过。"
             case .identity: return "新版签名身份与当前版本不同，请核对 GitHub 发布说明后手动安装。"
             case .notWritable: return "当前应用位置无法写入，请手动安装下载的 DMG。"
+            case .timeout: return "更新校验超时，请重试或手动打开安装包安装。"
             }
         }
+    }
+    static func runProcess(_ executable: String, arguments: [String], timeout: TimeInterval) throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+        try process.run()
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            if done.wait(timeout: .now() + 0.5) == .timedOut {
+                let pid = process.processIdentifier
+                if pid > 1 { kill(pid, SIGKILL) }
+                _ = done.wait(timeout: .now() + 0.5)
+            }
+            throw Failure.timeout
+        }
+        return process.terminationStatus
     }
     static func bundleVersion(_ url: URL) throws -> String {
         let data = try Data(contentsOf: url.appendingPathComponent("Contents/Info.plist"))
@@ -24,11 +47,8 @@ enum UpdateInstallation {
         return version
     }
     static func verifySignature(_ url: URL) throws {
-        let process = Process(); process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        process.arguments = ["--verify", "--deep", "--strict", url.path]
-        process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
-        try process.run(); process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw Failure.signature }
+        let status = try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", url.path], timeout: 30)
+        guard status == 0 else { throw Failure.signature }
     }
     static func verifyIdentity(from target: URL, to candidate: URL) throws {
         var current: SecStaticCode?, next: SecStaticCode?

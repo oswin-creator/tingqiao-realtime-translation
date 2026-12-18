@@ -8,7 +8,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         if closing { return .terminateNow }
         closing = true
         Task { @MainActor in
-            await model?.shutdown()
+            if let model {
+                await model.shutdownWithTimeout(seconds: 2.5)
+            }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

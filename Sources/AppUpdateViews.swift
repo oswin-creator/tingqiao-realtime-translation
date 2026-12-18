@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 private final class AppUpdatePresentation: ObservableObject {
     @Published var showing = false
@@ -66,8 +67,11 @@ private struct AppUpdateView: View {
             HStack {
                 Text("来源：GitHub · oswin-creator").font(.system(size: 10)).foregroundStyle(Palette.muted)
                 Spacer()
-                Button(updates.downloading ? "取消下载" : "关闭") { updates.cancel(); dismiss() }
-                    .keyboardShortcut(.cancelAction).disabled(updates.preparing || updates.restarting)
+                Button(updates.downloading || updates.preparing ? "取消" : "关闭") { updates.cancel(); dismiss() }
+                    .keyboardShortcut(.cancelAction).disabled(updates.restarting)
+                if let dmg = updates.fallbackDMG, !updates.busy {
+                    Button("在访达中打开") { NSWorkspace.shared.activateFileViewerSelecting([dmg]) }
+                }
                 if updates.offer != nil && !updates.busy {
                     Button("下载并更新") { model.installAppUpdate() }
                         .buttonStyle(.borderedProminent).tint(Palette.accent).disabled(!model.canInstallAppUpdate)

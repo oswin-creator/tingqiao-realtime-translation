@@ -84,9 +84,9 @@ Apple 识别范围取决于系统和语言资源。在「翻译设置 → 语音
 
 | 平台 | 下载文件 | 系统要求 |
 | --- | --- | --- |
-| Mac | [听桥 0.3.4 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.4/TingQiao-macOS-arm64-0.3.4.dmg) | Apple 芯片，macOS 14+ |
-| 安卓随身字幕 | [听桥字幕 0.3.7 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.4/TingQiao-Captions-Android-0.3.7.apk) | Android 8+ |
-| 文件校验 | [SHA-256 校验值](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.4/SHA256SUMS.txt) | 可用于核对下载完整性 |
+| Mac | [听桥 0.3.5 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.5/TingQiao-macOS-arm64-0.3.5.dmg) | Apple 芯片，macOS 14+ |
+| 安卓随身字幕 | [听桥字幕 0.3.7 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.5/TingQiao-Captions-Android-0.3.7.apk) | Android 8+ |
+| 文件校验 | [SHA-256 校验值](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.5/SHA256SUMS.txt) | 可用于核对下载完整性 |
 
 Mac 打开 DMG，把听桥拖进「应用程序」。安卓下载 APK 安装。也可以让手机与电脑连接同一个 Wi-Fi，用手机相机扫描 Mac 二维码，在浏览器直接看字幕，无需下载 App。
 
@@ -94,13 +94,13 @@ Mac 测试包使用固定自签名证书，尚未经过 Apple 公证，首次打
 
 本地识别模型在 App 中按需单独下载，每个模型都可单独移除。
 
-## 0.3.4 更新
+## 0.3.5 更新
 
-- 为 **阿里云 Qwen3.8 LiveTranslate** 新增 **约 30 秒纯展示软切分**：连续发言满 30 秒后，在紧接着的下一个句末标点处自动收口并另起新字幕卡，不改变云端 WebSocket / API 流逻辑。
-- 包含 Mac 0.3.3 与安卓 0.3.7 全部功能（语音播报双栏重构与微软 Azure 语音、MeloTTS 一键套件、Soniox 逐句播报与 30 字软切分、全端同步会议助手预设按键、安卓应用内检查更新）。
-- [查看发布说明](docs/RELEASE-0.3.4.md)。
+- **修复应用内自动更新下载后卡死、无法自动关闭及手动退出的问题**：为 DMG 挂载/卸载与签名校验补齐硬超时和防阻塞参数，为自动更新与 `Cmd+Q` 退出增加超时兜底，校验阶段支持随时取消，并在自动安装异常时保留安装包提供一键「在访达中打开」。
+- 包含 Mac 0.3.4 的阿里云 Qwen3.8 LiveTranslate 约 30 秒纯展示软切分，以及 Mac 0.3.3 / 安卓 0.3.7 全部功能。
+- [查看发布说明](docs/RELEASE-0.3.5.md)。
 
-## 识别模型 · 0.3.4
+## 识别模型 · 0.3.5
 
 | 引擎 | 下载大小 | 安装后 | 语言 |
 | --- | --- | --- | --- |

@@ -77,18 +77,24 @@ struct AppUpdatePackage: Sendable {
         guard fm.isWritableFile(atPath: target.deletingLastPathComponent().path) else { throw UpdateInstallation.Failure.notWritable }
         let mount = root.appendingPathComponent("mount", isDirectory: true)
         try fm.createDirectory(at: mount, withIntermediateDirectories: true)
-        func diskImage(_ arguments: [String]) throws {
-            let process = Process(); process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil"); process.arguments = arguments
-            process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
-            try process.run(); process.waitUntilExit()
-            guard process.terminationStatus == 0 else { throw BridgeError("无法打开更新安装包，请重试。", retryable: false) }
+        func diskImage(_ arguments: [String], timeout: TimeInterval = 30) throws {
+            let status = try UpdateInstallation.runProcess("/usr/bin/hdiutil", arguments: arguments, timeout: timeout)
+            guard status == 0 else { throw BridgeError("无法打开更新安装包，请重试。", retryable: false) }
         }
-        try diskImage(["attach","-readonly","-nobrowse","-mountpoint",mount.path,dmg.path])
-        defer { try? diskImage(["detach",mount.path]) }
+        func detachMount() {
+            if (try? diskImage(["detach", mount.path], timeout: 8)) == nil {
+                _ = try? diskImage(["detach", "-force", mount.path], timeout: 8)
+            }
+        }
+        try Task.checkCancellation()
+        try diskImage(["attach", "-readonly", "-nobrowse", "-noverify", "-noautoopen", "-mountpoint", mount.path, dmg.path], timeout: 30)
+        defer { detachMount() }
+        try Task.checkCancellation()
         let app = mount.appendingPathComponent("听桥.app", isDirectory: true)
         guard try UpdateInstallation.bundleVersion(app) == offer.version.description else { throw UpdateInstallation.Failure.invalidBundle }
         try UpdateInstallation.verifySignature(app)
         try UpdateInstallation.verifyIdentity(from: target, to: app)
+        try Task.checkCancellation()
         let staged = root.appendingPathComponent("听桥.app", isDirectory: true)
         try fm.copyItem(at: app, to: staged)
         let helper = root.appendingPathComponent("TingQiaoUpdater")
@@ -98,6 +104,7 @@ struct AppUpdatePackage: Sendable {
     func launch(parent: Int32) throws {
         let process = Process(); process.executableURL = helper
         process.arguments = ["--install",String(parent),staged.path,target.path,report.path]
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
         try process.run()
     }
@@ -109,6 +116,7 @@ struct AppUpdatePackage: Sendable {
     @Published var preparing = false
     @Published var restarting = false
     @Published var offer: AppUpdateOffer?
+    @Published var fallbackDMG: URL?
     @Published var progress: Double = 0
     @Published var received: Int64 = 0
     @Published var message = ""
@@ -118,7 +126,7 @@ struct AppUpdatePackage: Sendable {
     static var currentVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0" }
     func check() {
         guard !busy else { return }
-        offer = nil; message = ""; checking = true
+        offer = nil; fallbackDMG = nil; message = ""; checking = true
         operation = Task {
             defer { checking = false; operation = nil }
             do {
@@ -137,14 +145,17 @@ struct AppUpdatePackage: Sendable {
     }
     func install(canInstall: @escaping () -> Bool, onPrepared: @escaping () -> Void) {
         guard !busy, var release = offer else { return }
-        downloading = true; progress = 0; received = 0; message = ""
+        downloading = true; fallbackDMG = nil; progress = 0; received = 0; message = ""
         operation = Task {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("TingQiaoUpdate-\(UUID())", isDirectory: true)
             var handedOff = false
             defer {
                 session?.invalidateAndCancel(); session = nil
                 downloading = false; preparing = false; operation = nil
-                if !handedOff { try? FileManager.default.removeItem(at: root) }
+                if !handedOff {
+                    restarting = false
+                    try? FileManager.default.removeItem(at: root)
+                }
             }
             do {
                 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -160,7 +171,8 @@ struct AppUpdatePackage: Sendable {
                 configuration.timeoutIntervalForRequest = 60; configuration.timeoutIntervalForResource = 1800
                 let transfer = URLSession(configuration: configuration, delegate: downloader, delegateQueue: nil); session = transfer
                 let (file,response) = try await downloader.download(from: release.download, session: transfer)
-                defer { try? FileManager.default.removeItem(at: file) }
+                var keepFileForFallback = false
+                defer { if !keepFileForFallback { try? FileManager.default.removeItem(at: file) } }
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw BridgeError("更新下载未完成，请重试。") }
                 try Task.checkCancellation()
                 downloading = false; preparing = true
@@ -170,17 +182,32 @@ struct AppUpdatePackage: Sendable {
                 try FileManager.default.createDirectory(at: reportDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                 let report = reportDirectory.appendingPathComponent("last-update.txt")
                 let downloadedRelease = release
-                let ready = try await Task.detached(priority: .utility) { try AppUpdatePackage.prepare(dmg: file, offer: downloadedRelease, target: target, helperSource: helper, root: root, report: report) }.value
+                let ready: AppUpdatePackage
+                do {
+                    ready = try await Task.detached(priority: .utility) {
+                        try AppUpdatePackage.prepare(dmg: file, offer: downloadedRelease, target: target, helperSource: helper, root: root, report: report)
+                    }.value
+                } catch {
+                    if !(error is CancellationError) {
+                        let saved = reportDirectory.appendingPathComponent("TingQiao-macOS-arm64-\(downloadedRelease.version).dmg")
+                        try? FileManager.default.removeItem(at: saved)
+                        if (try? FileManager.default.moveItem(at: file, to: saved)) != nil {
+                            keepFileForFallback = true
+                            fallbackDMG = saved
+                        }
+                    }
+                    throw error
+                }
                 try Task.checkCancellation()
                 guard canInstall() else { throw BridgeError("请结束收音和当前任务后再安装更新。", retryable: false) }
                 try ready.launch(parent: ProcessInfo.processInfo.processIdentifier)
                 handedOff = true
                 restarting = true
                 onPrepared()
-            } catch is CancellationError { message = "下载已取消。" }
-            catch let error as URLError where error.code == .cancelled { message = "下载已取消。" }
+            } catch is CancellationError { message = "更新已取消。" }
+            catch let error as URLError where error.code == .cancelled { message = "更新已取消。" }
             catch { message = error.localizedDescription }
         }
     }
-    func cancel() { guard !preparing && !restarting else { return }; operation?.cancel(); session?.invalidateAndCancel() }
+    func cancel() { guard !restarting else { return }; operation?.cancel(); session?.invalidateAndCancel() }
 }

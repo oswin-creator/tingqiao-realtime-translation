@@ -2159,18 +2159,32 @@ final class AppModel: ObservableObject {
         guard canInstallAppUpdate else { return }
         appUpdates.install(canInstall: { [weak self] in self?.canInstallAppUpdate == true }) { [weak self] in
             Task { @MainActor in
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2.5) {
+                    Darwin._exit(0)
+                }
                 for window in NSApplication.shared.windows {
                     for sheet in window.sheets { window.endSheet(sheet) }
                 }
-                await self?.shutdown()
+                await self?.shutdownWithTimeout(seconds: 2.0)
                 NSApplication.shared.terminate(nil)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    exit(0)
+                    Darwin._exit(0)
                 }
             }
         }
     }
     func waitForPipelineRecovery() async { await pipelineRecovery?.value }
+    func shutdownWithTimeout(seconds: TimeInterval) async {
+        let task = Task { @MainActor in await self.shutdown() }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await task.value }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(0.1, seconds) * 1_000_000_000))
+            }
+            _ = await group.next()
+            group.cancelAll()
+        }
+    }
     func shutdown() async {
         stopVisionAssist()
         if isRunning { recordSessionEnd(id: sessionID, at: Date()) }

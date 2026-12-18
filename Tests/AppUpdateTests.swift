@@ -57,6 +57,13 @@ import Foundation
         try Data("tampered".utf8).write(to:plist)
         do { _=try UpdateInstallation.replace(staged:staged,target:target);preconditionFailure("damaged bundle installed") } catch { checks += 1 }
         check(try UpdateInstallation.bundleVersion(target)=="0.2.29","rejected update leaves current app intact")
-        print("PASS: \(checks) update metadata, source, checksum and atomic installation checks")
+        check(try UpdateInstallation.runProcess("/usr/bin/true",arguments:[],timeout:5)==0,"quick helper process completes")
+        do {
+            _ = try UpdateInstallation.runProcess("/bin/sleep",arguments:["10"],timeout:0.25)
+            preconditionFailure("hung helper process did not time out")
+        } catch UpdateInstallation.Failure.timeout {
+            checks += 1
+        }
+        print("PASS: \(checks) update metadata, source, checksum, timeout and atomic installation checks")
     }
 }
