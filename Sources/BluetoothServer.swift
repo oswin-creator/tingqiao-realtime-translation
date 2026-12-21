@@ -38,6 +38,7 @@ final class BluetoothCaptionServer: NSObject, CBPeripheralManagerDelegate {
     private var clients: [UUID: Client] = [:]
     var onState: ((String, Int) -> Void)?
     var onDiagnostic: ((String) -> Void)?
+    var onTimerExtend: ((Int) -> Void)?
     var onPeers: (([BluetoothPeer]) -> Void)?
     var onAssistantRequest: ((AssistantRequest, @escaping (AssistantReply) -> Void) -> Void)?
     func refreshPeers() { queue.async { self.onPeers?(self.trust.peers) } }
@@ -148,6 +149,9 @@ final class BluetoothCaptionServer: NSObject, CBPeripheralManagerDelegate {
             } else if client.authorized, let limit = BluetoothWire.moreLimit(command) {
                 client.captionLimit = max(client.captionLimit, limit)
                 peripheral.respond(to: request, withResult: .success); sendPending()
+            } else if client.authorized, let minutes = BluetoothWire.timerExtendMinutes(command), let onTimerExtend {
+                peripheral.respond(to: request, withResult: .success)
+                onTimerExtend(minutes)
             } else if client.authorized, let assistant = BluetoothWire.assistantRequest(command), let onAssistantRequest {
                 peripheral.respond(to: request, withResult: .success)
                 if client.assistantRequests.contains(assistant.id) { continue }
@@ -199,6 +203,7 @@ final class BluetoothCaptionServer: NSObject, CBPeripheralManagerDelegate {
                 latest.hasMore = sourceCaptions.count > slice.count
                 latest.assistant = client.assistant
                 guard var update = BluetoothWire.update(previous: client.previous, latest: latest, stream: stream, message: sequence) else { continue }
+                if update.timerEndAt != nil { update.serverNow = Date().timeIntervalSince1970 }
                 if client.previous == nil {
                     update.pairingToken = client.peer?.token
                     update.computerID = trust.computerID

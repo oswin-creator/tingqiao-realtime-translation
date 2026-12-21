@@ -16,6 +16,8 @@ struct BluetoothUpdate: Codable {
     var assistant: AssistantReply? = nil
     var hasMore: Bool? = nil
     var presetTitle: String? = nil
+    var timerEndAt: Double? = nil
+    var serverNow: Double? = nil
 }
 
 enum BluetoothWire {
@@ -28,9 +30,15 @@ enum BluetoothWire {
         let ids = Set(latest.captions.map(\.id))
         let changed = latest.captions.filter { old[$0.id] != $0 }
         let removed = (previous?.captions ?? []).map(\.id).filter { !ids.contains($0) }
-        if let previous, changed.isEmpty, removed.isEmpty, previous.status == latest.status, previous.running == latest.running, previous.pending == latest.pending, previous.assistant == latest.assistant, previous.hasMore == latest.hasMore, previous.presetTitle == latest.presetTitle { return nil }
-        return BluetoothUpdate(stream: stream, message: message, kind: previous == nil ? "snapshot" : "patch", status: latest.status, running: latest.running, pending: latest.pending, captions: previous == nil ? latest.captions : changed, removed: removed, assistant: previous?.assistant == latest.assistant ? nil : latest.assistant, hasMore: latest.hasMore, presetTitle: latest.presetTitle)
+        if let previous, changed.isEmpty, removed.isEmpty, previous.status == latest.status, previous.running == latest.running, previous.pending == latest.pending, previous.assistant == latest.assistant, previous.hasMore == latest.hasMore, previous.presetTitle == latest.presetTitle, previous.timerEndAt == latest.timerEndAt { return nil }
+        return BluetoothUpdate(stream: stream, message: message, kind: previous == nil ? "snapshot" : "patch", status: latest.status, running: latest.running, pending: latest.pending, captions: previous == nil ? latest.captions : changed, removed: removed, assistant: previous?.assistant == latest.assistant ? nil : latest.assistant, hasMore: latest.hasMore, presetTitle: latest.presetTitle, timerEndAt: latest.timerEndAt, serverNow: latest.serverNow)
     }
+    static func timerExtendMinutes(_ command: String) -> Int? {
+        guard command.hasPrefix("EXTEND:"), let minutes = Int(command.dropFirst(7)),
+              (-1...360).contains(minutes) else { return nil }
+        return minutes
+    }
+
     static func moreLimit(_ command: String) -> Int? {
         guard command.hasPrefix("MORE:"), let value = Int(command.dropFirst(5)), value >= 200 else { return nil }
         return min(value, 20000)

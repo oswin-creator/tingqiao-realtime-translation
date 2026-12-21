@@ -12,6 +12,8 @@ struct PhoneSnapshot: Codable {
     var totalCount: Int? = nil
     var hasMore: Bool? = nil
     var presetTitle: String? = nil
+    var timerEndAt: Double? = nil
+    var serverNow: Double? = nil
 }
 
 final class PhoneServer {
@@ -25,6 +27,7 @@ final class PhoneServer {
     private var html: Data
     private var assistantReplies: [String: AssistantReply] = [:]
     private var assistantOrder: [String] = []
+    var onTimerExtend: (@MainActor (Int) -> Void)?
     var onReady: ((UInt16) -> Void)?
     var onError: ((String) -> Void)?
     var onAssistantRequest: ((AssistantRequest, @escaping (AssistantReply) -> Void) -> Void)?
@@ -133,6 +136,12 @@ final class PhoneServer {
         let host = headers["host"]?.split(separator: ":").first.map(String.init) ?? ""
         guard host == "localhost" || host.split(separator: ".").count == 4 && host.allSatisfy({ $0.isNumber || $0 == "." }) else { send(connection, code: "403 Forbidden", type: "text/plain", body: Data()); return }
         if let origin = headers["origin"], origin != "http://\(headers["host"] ?? "")" { send(connection, code: "403 Forbidden", type: "text/plain", body: Data()); return }
+        if first[1] == "/api/timer/extend" {
+            guard headers["x-pairing-token"] == token else { send(connection, code: "401 Unauthorized", type: "text/plain", body: Data()); return }
+            guard first[0] == "POST" else { send(connection, code: "405 Method Not Allowed", type: "text/plain", body: Data()); return }
+            extendTimer(connection, body: body)
+            return
+        }
         if first[1].hasPrefix("/api/assistant/") {
             guard headers["x-pairing-token"] == token else { send(connection, code: "401 Unauthorized", type: "text/plain", body: Data()); return }
             respondToAssistant(connection, method: first[0], path: first[1], body: body)
@@ -155,6 +164,25 @@ final class PhoneServer {
             }
             send(connection, code: "200 OK", type: "application/json; charset=utf-8", body: encodedState(limit: limit))
         default: send(connection, code: "404 Not Found", type: "text/plain", body: Data())
+        }
+    }
+
+    private func extendTimer(_ connection: NWConnection, body: Data) {
+        struct TimerExtension: Decodable { let minutes: Int }
+        guard let request = try? JSONDecoder().decode(TimerExtension.self, from: body),
+              (-1...360).contains(request.minutes) else {
+            send(connection, code: "400 Bad Request", type: "text/plain", body: Data())
+            return
+        }
+        let connectionToken = token
+        let onTimerExtend = onTimerExtend
+        DispatchQueue.main.async {
+            onTimerExtend?(request.minutes)
+            // The callback enqueues the updated snapshot before this response.
+            self.queue.async {
+                guard self.token == connectionToken else { connection.cancel(); return }
+                self.send(connection, code: "200 OK", type: "application/json; charset=utf-8", body: self.snapshot)
+            }
         }
     }
 

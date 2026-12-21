@@ -84,6 +84,8 @@ struct SpokenSettingsView: View {
                 if selected.isCloud && !model.notice.isEmpty {
                     NoticeBar(text: model.notice) { model.notice = "" }
                 }
+                GuideButton(model: model, topic: .speech)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
                 SettingsPanel {
                     Picker("播报方式", selection: playbackMode) {
                         Text("本地离线播报").tag(false)

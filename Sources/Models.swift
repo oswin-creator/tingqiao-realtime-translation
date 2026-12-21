@@ -193,6 +193,58 @@ enum VisionTriggerMode: String, Codable, CaseIterable, Equatable, Sendable {
     }
 }
 
+enum GuideTopic: String, CaseIterable, Identifiable {
+    case aliyun, soniox, speech
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .aliyun: return "阿里云 Qwen"
+        case .soniox: return "Soniox"
+        case .speech: return "语音播报"
+        }
+    }
+}
+
+enum FloatingCaptionMode: String, Codable, CaseIterable, Identifiable {
+    case bilingual, translationOnly, originalOnly
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .bilingual: return "双语"
+        case .translationOnly: return "仅译文"
+        case .originalOnly: return "仅原文"
+        }
+    }
+}
+
+enum SeasonalEffectMode: String, Codable, CaseIterable, Identifiable {
+    case auto, spring, summer, autumn, winter, off
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "自动按季节"
+        case .spring: return "春·迎春花"
+        case .summer: return "夏·椰风"
+        case .autumn: return "秋·枫叶"
+        case .winter: return "冬·落雪"
+        case .off: return "关闭"
+        }
+    }
+
+    func resolved(for date: Date, calendar: Calendar = .current) -> Self {
+        guard self == .auto else { return self }
+        switch calendar.component(.month, from: date) {
+        case 3...5: return .spring
+        case 6...8: return .summer
+        case 9...11: return .autumn
+        default: return .winter
+        }
+    }
+}
+
 struct AppSettings: Codable {
     var mode: MeetingMode = .online
     var language = "en-US"
@@ -218,6 +270,10 @@ struct AppSettings: Codable {
     var floatingOpacity = 1.0
     var floatingAlwaysOnTop = true
     var floatingFontSize = 24.0
+    var floatingCaptionMode: FloatingCaptionMode = .bilingual
+    var seasonalEffect: SeasonalEffectMode = .auto
+    var guideFontSize: Double = 13
+    var guideAlwaysOnTop = true
     var visionAssistEnabled = false
     var visionSensitivity: VisionSensitivity = .slideChange
     var visionTriggerMode: VisionTriggerMode = .smart
@@ -269,7 +325,8 @@ struct AppSettings: Codable {
         case mode, language, targetLanguage, microphoneID, applicationID, provider, baseURL, model
         case useTwoStageTranslation, preTranslateProvider, preTranslateBaseURL, preTranslateModel
         case recognitionEngine, localRecognition, showOriginal, fontSize, useTranslationContext, translationContextCount
-        case floatingOpacity, floatingAlwaysOnTop, floatingFontSize
+        case floatingOpacity, floatingAlwaysOnTop, floatingFontSize, floatingCaptionMode
+        case seasonalEffect, guideFontSize, guideAlwaysOnTop
         case useTerminology, useTerminologyMemory, terminologyDomains
         case visionAssistEnabled, visionSensitivity, visionTriggerMode, visionIntervalSeconds
         case liveTranslationProvider, liveTranslateRegion, liveTranslateVoice, liveTranslateVoiceClone
@@ -308,6 +365,10 @@ extension AppSettings {
         floatingOpacity = min(1, max(0, try values.decodeIfPresent(Double.self, forKey: .floatingOpacity) ?? floatingOpacity))
         floatingAlwaysOnTop = try values.decodeIfPresent(Bool.self, forKey: .floatingAlwaysOnTop) ?? floatingAlwaysOnTop
         floatingFontSize = min(48, max(12, try values.decodeIfPresent(Double.self, forKey: .floatingFontSize) ?? fontSize))
+        floatingCaptionMode = try values.decodeIfPresent(FloatingCaptionMode.self, forKey: .floatingCaptionMode) ?? .bilingual
+        seasonalEffect = try values.decodeIfPresent(SeasonalEffectMode.self, forKey: .seasonalEffect) ?? .auto
+        guideFontSize = min(22, max(11, try values.decodeIfPresent(Double.self, forKey: .guideFontSize) ?? 13))
+        guideAlwaysOnTop = try values.decodeIfPresent(Bool.self, forKey: .guideAlwaysOnTop) ?? true
         if values.contains(.liveTranslationProvider) {
             liveTranslationProvider = try values.decode(LiveTranslationProvider.self, forKey: .liveTranslationProvider)
         } else {

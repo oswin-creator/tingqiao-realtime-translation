@@ -83,9 +83,9 @@ In online mode, TingQiao reads playback audio through ScreenCaptureKit and leave
 
 | Platform | Download | Requirements |
 | --- | --- | --- |
-| Mac | [TingQiao 0.3.5 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.5/TingQiao-macOS-arm64-0.3.5.dmg) | Apple silicon, macOS 14+ |
-| Android companion | [TingQiao Captions 0.3.7 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.5/TingQiao-Captions-Android-0.3.7.apk) | Android 8+ |
-| Integrity | [SHA-256 checksums](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.3.5/SHA256SUMS.txt) | Verify downloaded files |
+| Mac | [TingQiao 0.4.0 · DMG](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.4.0/TingQiao-macOS-arm64-0.4.0.dmg) | Apple silicon, macOS 14+ |
+| Android companion | [TingQiao Captions 0.3.8 · APK](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.4.0/TingQiao-Captions-Android-0.3.8.apk) | Android 8+ |
+| Integrity | [SHA-256 checksums](https://github.com/oswin-creator/tingqiao-realtime-translation/releases/download/v0.4.0/SHA256SUMS.txt) | Verify downloaded files |
 
 Open the DMG and drag TingQiao to Applications. Install the APK on Android, or scan the Mac's Wi-Fi QR code with a phone camera and read captions directly in the browser. Mac and phone must share the same Wi-Fi for browser access.
 
@@ -93,13 +93,14 @@ The Mac preview uses a stable self-signed release identity and is not Apple-nota
 
 Local ASR weights are downloaded separately from the sources shown in settings. Each model can be removed individually.
 
-## What changed in 0.3.5
+## What changed in 0.4.0
 
-- **Fixed in-app auto-update hang after download**: added hard timeouts and `-noverify`/`-force` safeguards to DMG mount/detach and `codesign` verification, added a guaranteed exit watchdog and bounded `shutdown()` timeout so TingQiao never gets stuck unable to quit, and kept a one-click Finder fallback if auto-prepare fails.
-- Includes Mac 0.3.4's display-only ~30-second soft splitting for Alibaba Cloud Qwen3.8 LiveTranslate and all Mac 0.3.3 / Android 0.3.7 features.
-- [Release notes](docs/RELEASE-0.3.5.md).
+- **Step-by-step illustrated setup guides** (floating, pinnable, resizable, zoomable) for Alibaba Cloud Bailian (Qwen), Soniox, and Microsoft Azure Free F0 / local TTS.
+- **Session timer & auto-stop** (default Unlimited, 30-min steps) with live countdown and quick extend synced across Mac, floating window, Wi-Fi web page, and **Android 0.3.8** (Wi-Fi & Bluetooth).
+- **Floating caption upgrades**: 3-way mode (Bilingual / Translation Only / Original Only) and free resizing down to `190×96`, plus Qwen voice-setting jump, unified Assistant button styling, and interactive 4-season ambient control-bar effects.
+- [Release notes](docs/RELEASE-0.4.0.md).
 
-## Recognition models · 0.3.5
+## Recognition models · 0.4.0
 
 | Engine | Download | Installed | Language |
 | --- | --- | --- | --- |

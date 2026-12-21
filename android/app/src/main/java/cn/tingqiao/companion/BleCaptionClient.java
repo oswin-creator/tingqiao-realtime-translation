@@ -214,6 +214,10 @@ public final class BleCaptionClient {
         enqueue("QA:"+(action.equals("answer")?"A:":action.equals("explain")?"E:":"P:")+id);
         return true;
     }
+    public boolean extendTimer(int minutes){
+        if(!authenticated || gatt==null || control==null || minutes<0 || minutes>360 || writes.size()>30)return false;
+        enqueue("EXTEND:"+minutes);return true;
+    }
     public boolean requestMore(int limit){
         if(!authenticated || gatt==null || control==null || limit<200 || writes.size()>30)return false;
         enqueue("MORE:"+limit);

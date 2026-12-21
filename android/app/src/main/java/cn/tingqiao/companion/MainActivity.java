@@ -30,7 +30,26 @@ public class MainActivity extends Activity {
     private int blePrependHeight = -1;
     private static final int[] CAPTION_SIZES = {16, 20, 24, 28, 34, 40};
     private int captionSize = 24;
-    private TextView bleStatus;
+    private TextView bleStatus, bleTimer;
+    private LinearLayout bleTimerBar;
+    private Double bleTimerEnd=null;
+    private long bleClockOffset=0;
+    private double bleLastServerNow=Double.NaN;
+    private final android.os.Handler timerHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable timerTick=new Runnable(){public void run(){drawBleTimer();timerHandler.postDelayed(this,1000);}};
+    private void drawBleTimer(){
+        if(bleTimerBar==null)return;
+        boolean visible=blePage && bleTimerEnd!=null;bleTimerBar.setVisibility(visible?View.VISIBLE:View.GONE);
+        if(!visible)return;
+        long seconds=Math.max(0,(long)Math.ceil((bleTimerEnd*1000-System.currentTimeMillis()-bleClockOffset)/1000.0));
+        long hours=seconds/3600, minutes=seconds%3600/60, remaining=seconds%60;
+        bleTimer.setText(hours>0?String.format(java.util.Locale.US,"%d:%02d:%02d",hours,minutes,remaining):String.format(java.util.Locale.US,"%02d:%02d",minutes,remaining));
+        bleTimer.setTextColor(seconds<=300?Color.rgb(166,99,33):ACCENT);
+    }
+    private void chooseBleExtension(){
+        String[] choices={"+15 分钟","+30 分钟","+60 分钟","改为不限时长"};int[] values={15,30,60,0};
+        new android.app.AlertDialog.Builder(this).setItems(choices,(dialog,which)->{if(!ble.extendTimer(values[which]))Toast.makeText(this,"延长失败，请检查蓝牙连接",Toast.LENGTH_SHORT).show();}).show();
+    }
     private EditText bleCode;
     private LinearLayout bleDevices, bleRows;
     private ScrollView bleScroll;
@@ -60,6 +79,7 @@ public class MainActivity extends Activity {
                 if(assistantPanel!=null && assistantRequestId.equals(id))assistantPanel.update("Mac 暂时无法接收问答，请确认听桥已更新。",false);
             }
         });
+        timerHandler.post(timerTick);
         showPairing();
     }
     @Override public void setContentView(View content) {
@@ -314,7 +334,12 @@ public class MainActivity extends Activity {
         LinearLayout header=column(10,3);header.setBackgroundColor(BG);header.setElevation(dp(1));
         bleStatus=text("正在连接…",11,MUTED,false);
         bleStatus.setIncludeFontPadding(false);
-        header.addView(bleStatus);
+        LinearLayout statusRow=new LinearLayout(this);statusRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        statusRow.addView(bleStatus,new LinearLayout.LayoutParams(0,-2,1));
+        bleTimerBar=new LinearLayout(this);bleTimerBar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        bleTimer=text("",12,ACCENT,true);bleTimer.setPadding(dp(8),dp(4),dp(8),dp(4));bleTimer.setBackground(rounded(Color.rgb(235,234,255),12));bleTimerBar.addView(bleTimer);
+        Button extend=action("+延长");extend.setOnClickListener(v->chooseBleExtension());bleTimerBar.addView(extend);bleTimerBar.setVisibility(View.GONE);statusRow.addView(bleTimerBar);header.addView(statusRow);
+        bleTimerEnd=null;bleLastServerNow=Double.NaN;
         LinearLayout actions=new LinearLayout(this);
         Button original=action(bleOriginal?"双语":"译文");
         original.setOnClickListener(v->{bleOriginal=!bleOriginal;original.setText(bleOriginal?"双语":"译文");renderBluetooth();});
@@ -380,6 +405,9 @@ public class MainActivity extends Activity {
     private void applyBluetoothUpdate(JSONObject update){
         if(!blePage)return;
         try{
+            bleTimerEnd=update.optBoolean("running") && !update.isNull("timerEndAt") ? update.optDouble("timerEndAt") : null;
+            if(!update.isNull("serverNow") && update.optDouble("serverNow")!=bleLastServerNow){bleLastServerNow=update.optDouble("serverNow");bleClockOffset=(long)(bleLastServerNow*1000)-System.currentTimeMillis();}
+            drawBleTimer();
             String kind=update.getString("kind");if("snapshot".equals(kind)){bleCaptions.clear();bleCaptionLimit=Math.max(200,update.getJSONArray("captions").length());}else if(!"patch".equals(kind))throw new JSONException("invalid update");
             if(update.has("presetTitle") && blePresetButton != null){String title=update.optString("presetTitle", "").trim();blePresetButton.setText(title.isEmpty()?"预设提问":title);}
             if(update.has("hasMore"))bleHasMore=update.optBoolean("hasMore",false);
@@ -450,5 +478,5 @@ public class MainActivity extends Activity {
     @Override protected void onPause(){super.onPause();if(web!=null)web.onPause();}
     @Override protected void onResume(){super.onResume();if(web!=null)web.onResume();if(ble!=null && blePage)ble.resume();}
     @Override protected void onSaveInstanceState(Bundle state){super.onSaveInstanceState(state);updater.save(state);}
-    @Override protected void onDestroy(){updater.destroy();if(web!=null)web.destroy();if(ble!=null)ble.destroy();super.onDestroy();}
+    @Override protected void onDestroy(){timerHandler.removeCallbacksAndMessages(null);updater.destroy();if(web!=null)web.destroy();if(ble!=null)ble.destroy();super.onDestroy();}
 }

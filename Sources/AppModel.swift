@@ -54,6 +54,13 @@ final class AppModel: ObservableObject {
     @Published var pairedPhones: [BluetoothPeer] = []
     @Published var floatingVisible = false
     @Published var startedAt: Date?
+    @Published var showingStartSessionPrompt = false
+    @Published var selectedDurationMinutes = 0
+    @Published private(set) var sessionTimerEndAt: Date?
+    @Published private(set) var sessionRemainingSeconds: Int?
+    @Published private(set) var highlightLiveTranslateVoice = false
+    @Published private(set) var liveTranslateVoiceFocusRequest: UUID?
+    @Published var guideTopic: GuideTopic = .aliyun
     @Published var checkingAPI = false
     @Published var apiResult = ""
     @Published var checkingPreTranslateAPI = false
@@ -166,6 +173,8 @@ final class AppModel: ObservableObject {
     private var storageHealthy = true
     private var speechAuthorized = false
     private var floating: NSPanel?
+    private var guidePanel: NSPanel?
+    private var voiceHighlightTask: Task<Void, Never>?
     private var terminating = false
     private var lastAudioAt = Date()
     private var lastDiskCheck = Date.distantPast
@@ -183,7 +192,7 @@ final class AppModel: ObservableObject {
     var currentCaptureEpoch: UUID { captureEpoch }
     var currentPipelineGeneration: Int { pipelineGeneration }
     var languageSelectionLocked: Bool { isRunning || isStarting || isStopping || installingAppleLanguage || downloadingWhisper }
-    var modelManagementLocked: Bool { languageSelectionLocked || recognitionActive || previewActive || choosingMeetingDomains || isRecoveringPipeline }
+    var modelManagementLocked: Bool { languageSelectionLocked || recognitionActive || previewActive || choosingMeetingDomains || showingStartSessionPrompt || isRecoveringPipeline }
 
     func offerWalkthrough() {
         guard backgroundWorkEnabled, walkthroughStep == nil, !isRunning, !isStarting,
@@ -351,6 +360,16 @@ final class AppModel: ObservableObject {
         }
         server.onAssistantRequest = remoteAssistant
         bluetooth.onAssistantRequest = remoteAssistant
+        server.onTimerExtend = { [weak self] minutes in
+            guard let self, self.phoneEnabled else { return }
+            self.extendSessionTimer(minutes: minutes)
+        }
+        bluetooth.onTimerExtend = { [weak self] minutes in
+            Task { @MainActor in
+                guard let self, self.bluetoothEnabled else { return }
+                self.extendSessionTimer(minutes: minutes)
+            }
+        }
         if CommandLine.arguments.contains("--ui-preview") || CommandLine.arguments.contains("--connection-check") {
             bluetooth.onDiagnostic = { print("[BLE test] " + $0); fflush(stdout) }
         }
@@ -365,7 +384,15 @@ final class AppModel: ObservableObject {
         guard startBackgroundWork else { return }
         sleepObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in if self?.isRunning == true { self?.captureFailed("电脑即将休眠，唤醒后将尝试重新收音。") } } })
         sleepObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in if self?.isRunning == true { self?.captureFailed("电脑已唤醒，正在恢复收音。") } } })
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in Task { @MainActor in self?.pump() } }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshSessionTimer()
+                self?.pump()
+            }
+        }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     func refreshDevices() { devices = AudioCapture.devices() }
@@ -497,22 +524,75 @@ final class AppModel: ObservableObject {
     }
 
     func start() {
-        guard !languageSelectionLocked, !choosingMeetingDomains else { return }
-        if settings.liveTranslateEnabled {
-            beginCapture()
-            return
+        guard !languageSelectionLocked, !showingStartSessionPrompt, !terminating else { return }
+        selectedDurationMinutes = 0
+        choosingMeetingDomains = !settings.liveTranslateEnabled
+        if choosingMeetingDomains { meetingDomainSelection = settings.terminologyDomains }
+        showingStartSessionPrompt = true
+        if backgroundWorkEnabled {
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            NSApplication.shared.windows.first { $0.title == "听桥" }?.makeKeyAndOrderFront(nil)
         }
-        meetingDomainSelection = settings.terminologyDomains
-        choosingMeetingDomains = true
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        NSApplication.shared.windows.first { $0.title == "听桥" }?.makeKeyAndOrderFront(nil)
     }
 
-    func confirmMeetingDomains() {
-        guard choosingMeetingDomains, !languageSelectionLocked else { return }
-        rememberMeetingDomains(meetingDomainSelection)
+    func cancelStartSession() {
+        showingStartSessionPrompt = false
         choosingMeetingDomains = false
-        beginCapture()
+    }
+
+    func confirmStartSession() {
+        guard showingStartSessionPrompt, !languageSelectionLocked, !terminating else { return }
+        if choosingMeetingDomains { rememberMeetingDomains(meetingDomainSelection) }
+        let minutes = selectedDurationMinutes == 0 ? 0 : min(360, max(30, selectedDurationMinutes))
+        cancelStartSession()
+        stylePreview = false
+        beginCapture(durationMinutes: minutes)
+    }
+
+    func extendSessionTimer(minutes: Int) {
+        guard isRunning else { return }
+        let now = Date()
+        sessionTimerEndAt = minutes > 0
+            ? max(now, sessionTimerEndAt ?? now).addingTimeInterval(Double(minutes) * 60)
+            : nil
+        refreshSessionTimer(now: now)
+        publishPhone()
+    }
+
+    func refreshSessionTimer(now: Date = Date()) {
+        guard isRunning, let endAt = sessionTimerEndAt else {
+            if sessionRemainingSeconds != nil { sessionRemainingSeconds = nil }
+            return
+        }
+        let remaining = Int(ceil(endAt.timeIntervalSince(now)))
+        if remaining <= 0 {
+            notice = "已到达预计使用时长，已自动结束翻译。"
+            stop()
+        } else if sessionRemainingSeconds != remaining {
+            sessionRemainingSeconds = remaining
+        }
+    }
+
+    private func clearSessionTimer() {
+        sessionTimerEndAt = nil
+        sessionRemainingSeconds = nil
+    }
+
+    func focusLiveTranslateVoice() {
+        voiceHighlightTask?.cancel()
+        highlightLiveTranslateVoice = false
+        liveTranslateVoiceFocusRequest = UUID()
+    }
+
+    func didFocusLiveTranslateVoice(_ request: UUID) {
+        guard liveTranslateVoiceFocusRequest == request else { return }
+        liveTranslateVoiceFocusRequest = nil
+        highlightLiveTranslateVoice = true
+        voiceHighlightTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            self?.highlightLiveTranslateVoice = false
+        }
     }
 
     func rememberMeetingDomains(_ domains: [String]) {
@@ -520,7 +600,7 @@ final class AppModel: ObservableObject {
         if backgroundWorkEnabled { settings.save() }
     }
 
-    private func beginCapture() {
+    private func beginCapture(durationMinutes: Int) {
         guard !CommandLine.arguments.contains("--connection-check") else { notice = "连接检查模式仅显示测试字幕，不开启收音。请正常重开听桥后使用会议翻译。"; return }
         guard !languageSelectionLocked, storageHealthy, let store else { return }
         let liveProvider = settings.liveTranslationProvider
@@ -640,6 +720,10 @@ final class AppModel: ObservableObject {
                 }
                 let sessionStart = Date()
                 isRunning = true; startedAt = sessionStart; isStarting = false; notice = ""
+                if durationMinutes > 0 {
+                    sessionTimerEndAt = sessionStart.addingTimeInterval(Double(durationMinutes) * 60)
+                    refreshSessionTimer(now: sessionStart)
+                }
                 if settings.liveTranslationProvider == .aliyun && settings.visionAssistEnabled { startVisionAssist() }
                 recordSessionStart(id: sessionID, at: sessionStart)
                 diagnostics?.record(.captureReady)
@@ -662,6 +746,8 @@ final class AppModel: ObservableObject {
         stopVisionAssist()
         guard !isStarting, !isStopping else { return }
         isRunning = false; isStopping = true; isReconnecting = false
+        clearSessionTimer()
+        publishPhone()
         recordSessionEnd(id: sessionID, at: Date())
         diagnostics?.record(.captureStop)
         spokenOrder.removeAll(); liveSpokenPrefixes.removeAll(); liveSpokenCompleted.removeAll(); spoken.endMeeting()
@@ -1239,7 +1325,9 @@ final class AppModel: ObservableObject {
             return display
         }
         let defaultCaptions = Array(displayable.suffix(Self.captionPageSize))
-        let snapshot = PhoneSnapshot(status: status, running: isRunning && !isReconnecting, captions: defaultCaptions, pending: pendingCount, totalCount: displayable.count, hasMore: displayable.count > defaultCaptions.count, presetTitle: assistantSettings.presetTitle)
+        let snapshot = PhoneSnapshot(status: status, running: isRunning && !isReconnecting, captions: defaultCaptions, pending: pendingCount, totalCount: displayable.count, hasMore: displayable.count > defaultCaptions.count, presetTitle: assistantSettings.presetTitle,
+                                     timerEndAt: sessionTimerEndAt?.timeIntervalSince1970,
+                                     serverNow: sessionTimerEndAt.map { _ in Date().timeIntervalSince1970 })
         server.publish(snapshot, allCaptions: displayable)
         if bluetoothEnabled { bluetooth.publish(snapshot, allCaptions: displayable) }
         diagnostics?.record(.phonePublishEnd)
@@ -2152,7 +2240,7 @@ final class AppModel: ObservableObject {
     }
     var canInstallAppUpdate: Bool {
         !languageSelectionLocked && !recognitionActive && !previewActive && translationsActive.isEmpty
-            && !assistantBusy && !isRecoveringPipeline && !choosingMeetingDomains && !isClearing
+            && !assistantBusy && !isRecoveringPipeline && !showingStartSessionPrompt && !choosingMeetingDomains && !isClearing
             && !downloadingWhisper && downloadingModel == nil && !installingAppleLanguage
     }
     func installAppUpdate() {
@@ -2189,6 +2277,10 @@ final class AppModel: ObservableObject {
         stopVisionAssist()
         if isRunning { recordSessionEnd(id: sessionID, at: Date()) }
         terminating = true; isRunning = false
+        clearSessionTimer()
+        cancelStartSession()
+        guidePanel?.close()
+        guidePanel = nil
         clearPendingLiveDraft()
         cancelDraftPreTranslation()
         clearAllRefinableAudio()
@@ -2206,6 +2298,36 @@ final class AppModel: ObservableObject {
         if let activity = sleepActivity { ProcessInfo.processInfo.endActivity(activity); sleepActivity = nil }
         await diagnostics?.finish()
     }
+    func openGuide(_ topic: GuideTopic) {
+        guideTopic = topic
+        if guidePanel == nil {
+            let visible = (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame
+                ?? NSRect(x: 0, y: 0, width: 720, height: 740)
+            let width = min(720, max(360, visible.width - 24))
+            let height = min(740, max(300, visible.height - 24))
+            let frame = NSRect(x: visible.midX - width / 2, y: visible.midY - height / 2, width: width, height: height)
+            let panel = CaptionPanel(contentRect: frame, styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                                     backing: .buffered, defer: false)
+            panel.title = "听桥 · 配置教程"
+            panel.hidesOnDeactivate = false
+            panel.titlebarAppearsTransparent = true
+            panel.titleVisibility = .hidden
+            panel.isReleasedWhenClosed = false
+            panel.minSize = NSSize(width: 360, height: 300)
+            panel.contentView = DeferredResizeContainer(rootView: GuideFloatingView(model: self))
+            panel.setFrame(frame, display: false)
+            guidePanel = panel
+        }
+        guidePanel?.level = settings.guideAlwaysOnTop ? .floating : .normal
+        guidePanel?.makeKeyAndOrderFront(nil)
+    }
+
+    func toggleGuideOnTop() {
+        settings.guideAlwaysOnTop.toggle()
+        settings.save()
+        guidePanel?.level = settings.guideAlwaysOnTop ? .floating : .normal
+    }
+
     func updateFloatingAppearance() {
         floating?.alphaValue = 1
         floating?.hasShadow = settings.floatingOpacity > 0.001
@@ -2222,7 +2344,7 @@ final class AppModel: ObservableObject {
                 panel.titlebarAppearsTransparent = true; panel.isMovableByWindowBackground = true
                 panel.isOpaque = false; panel.backgroundColor = .clear
                 panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-                panel.isReleasedWhenClosed = false; panel.minSize = NSSize(width: 420, height: 165)
+                panel.isReleasedWhenClosed = false; panel.minSize = NSSize(width: 190, height: 96)
                 panel.contentView = DeferredResizeContainer(rootView: FloatingCaptions(model: self), showResizeOutline: true)
                 let delegate = FloatingWindowDelegate { [weak self] in self?.floatingVisible = false }
                 floatingDelegate = delegate; panel.delegate = delegate

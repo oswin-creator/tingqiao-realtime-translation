@@ -207,89 +207,157 @@ struct CaptionScroll<Content: View>: View {
     }
 }
 
+private final class FloatingControlsState: ObservableObject {
+    @Published var showingOptions = false
+}
+
 struct FloatingCaptions: View {
     @ObservedObject var model: AppModel
+    @StateObject private var controls = FloatingControlsState()
+
     private var opacity: Binding<Double> {
         Binding(get: { 1 - model.settings.floatingOpacity }, set: {
             model.settings.floatingOpacity = $0 >= 0.999 ? 0 : 1 - $0
             model.updateFloatingAppearance()
         })
     }
+
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 9) {
-                Image(systemName: "waveform").font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.accent)
-                Text("听桥字幕").font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.ink).fixedSize()
-                Spacer(minLength: 0)
-                if !model.floatingFollowsLatest {
-                    Button { model.floatingFollowsLatest = true } label: { Image(systemName: "arrow.down.to.line") }.help("回到最新字幕")
+        GeometryReader { geometry in
+            let wide = geometry.size.width >= 380
+            let hasRoomForAssistant = geometry.size.height >= 132
+            VStack(spacing: 0) {
+                toolbar(wide: wide)
+                if wide || (geometry.size.width >= 300 && hasRoomForAssistant) {
+                    HStack(spacing: 8) {
+                        AssistantButtons(model: model, compact: true, iconsOnly: geometry.size.width < 475)
+                        Spacer(minLength: 0)
+                        if wide {
+                            opacityControl(width: 42)
+                            fontControls
+                        }
+                    }.padding(.horizontal, 10).padding(.bottom, 4)
                 }
-                HStack(spacing: 4) {
-                    Image(systemName: "circle.lefthalf.filled").font(.system(size: 10))
-                    Slider(value: opacity, in: 0...1).frame(width: 70).help("背景透明度").accessibilityLabel("背景透明度")
+                Rectangle().fill(Palette.line).frame(height: 0.5).opacity(model.settings.floatingOpacity)
+                captionContent(hasRoomForHistory: hasRoomForAssistant)
+                if hasRoomForAssistant {
+                    AssistantReplyRegion(presentation: model.assistantPresentation, compact: true)
                 }
-                Button {
-                    model.settings.floatingAlwaysOnTop.toggle(); model.updateFloatingAppearance()
-                } label: { Image(systemName: model.settings.floatingAlwaysOnTop ? "pin.fill" : "pin")
-                        .foregroundStyle(model.settings.floatingAlwaysOnTop ? Palette.accent : Palette.muted) }
-                    .help(model.settings.floatingAlwaysOnTop ? "取消始终置顶" : "始终置顶")
-                    .accessibilityLabel("始终置顶")
-                Divider().frame(height: 14).opacity(model.settings.floatingOpacity)
-                Button { changeFont(-2) } label: { Image(systemName: "textformat.size.smaller") }.help("减小字幕字号")
-                    .disabled(model.settings.floatingFontSize <= 12)
-                Text("\(Int(model.settings.floatingFontSize))").monospacedDigit().font(.system(size: 10)).frame(width: 18)
-                Button { changeFont(2) } label: { Image(systemName: "textformat.size.larger") }.help("增大字幕字号")
-                    .disabled(model.settings.floatingFontSize >= 48)
-            }.buttonStyle(.plain).foregroundStyle(Palette.muted).padding(.leading, 76).padding(.trailing, 12).frame(height: 34)
-            HStack {
-                Text("实时字幕").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.muted)
-                Spacer()
-                AssistantButtons(model: model, compact: true)
-            }.padding(.horizontal, 13).padding(.vertical, 4)
-            Rectangle().fill(Palette.line).frame(height: 0.5).opacity(model.settings.floatingOpacity)
-            let floatingItems = model.floatingCaptions
-            if floatingItems.isEmpty {
-                Text("等待字幕…").foregroundStyle(Palette.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                if !model.floatingFollowsLatest && model.hasMoreFloatingCaptions {
-                    Button("加载更早字幕") { model.loadMoreFloatingCaptions() }
-                        .buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(Palette.muted)
-                        .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 3)
-                }
-                MeetingCaptionList(captions: floatingItems,
-                                   showOriginal: model.settings.showOriginal,
-                                   fontSize: model.settings.floatingFontSize,
-                                   reading: model.spoken.reading,
-                                   followsLatest: $model.floatingFollowsLatest,
-                                   floatingOpacity: model.settings.floatingOpacity,
-                                   hasMoreHistory: model.hasMoreFloatingCaptions,
-                                   onLoadMore: { model.loadMoreFloatingCaptions() },
-                                   onDelete: nil)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.vertical, 6)
             }
-            AssistantReplyRegion(presentation: model.assistantPresentation, compact: true)
         }.background(Palette.canvas.opacity(model.settings.floatingOpacity))
             .environment(\.captionSurfaceOpacity, model.settings.floatingOpacity)
             .clipShape(RoundedRectangle(cornerRadius: 14))
             .ignoresSafeArea(.container, edges: .top).preferredColorScheme(.light)
-    }
-    @ViewBuilder
-    private func floatingCard(_ caption: Caption) -> some View {
-        let card = VStack(alignment: .leading, spacing: 4) {
-            if !caption.original.isEmpty && (model.settings.showOriginal || caption.isDraft == true || caption.translated.isEmpty) {
-                Text(caption.original).font(.system(size: max(11, model.settings.floatingFontSize * 0.62))).foregroundStyle(Palette.muted)
+            .onChange(of: model.floatingVisible) {
+                if !model.floatingVisible { controls.showingOptions = false }
             }
-            Text(caption.displayText)
-                .font(.system(size: model.settings.floatingFontSize, weight: .medium)).foregroundStyle(Palette.ink)
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 7)
-            .background(.white.opacity(0.78 * model.settings.floatingOpacity), in: RoundedRectangle(cornerRadius: 10))
-        if caption.isDraft == true || caption.isProvisional == true {
-            card
+    }
+
+    private func toolbar(wide: Bool) -> some View {
+        HStack(spacing: 7) {
+            if wide {
+                Label("听桥字幕", systemImage: "waveform").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Palette.ink).fixedSize()
+            }
+            Spacer(minLength: 0)
+            if wide, !model.floatingFollowsLatest { followButton }
+            SessionCountdown(model: model)
+            if wide {
+                modePicker
+                pinButton
+            } else {
+                Button { controls.showingOptions.toggle() } label: {
+                    Image(systemName: "ellipsis.circle").font(.system(size: 14))
+                }.help("字幕选项").accessibilityLabel("字幕选项")
+                    .popover(isPresented: $controls.showingOptions, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                modePicker
+                                Spacer()
+                                pinButton
+                                if !model.floatingFollowsLatest { followButton }
+                            }
+                            HStack {
+                                opacityControl(width: 80)
+                                Spacer()
+                                fontControls
+                            }
+                        }.padding(12).frame(width: 216)
+                            .foregroundStyle(Palette.muted).font(.system(size: 11)).buttonStyle(.plain)
+                    }
+            }
+        }.buttonStyle(.plain).foregroundStyle(Palette.muted).font(.system(size: 11))
+            .padding(.leading, 68).padding(.trailing, 10).frame(height: 34)
+    }
+
+    @ViewBuilder private func captionContent(hasRoomForHistory: Bool) -> some View {
+        let captions = model.floatingCaptions
+        if captions.isEmpty {
+            Text("等待字幕…").foregroundStyle(Palette.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            card.textSelection(.enabled)
+            if hasRoomForHistory && !model.floatingFollowsLatest && model.hasMoreFloatingCaptions {
+                Button("加载更早字幕") { model.loadMoreFloatingCaptions() }
+                    .buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(Palette.muted)
+                    .frame(maxWidth: .infinity).padding(.vertical, 3)
+            }
+            MeetingCaptionList(captions: captions, showOriginal: model.settings.showOriginal,
+                               fontSize: model.settings.floatingFontSize, reading: model.spoken.reading,
+                               followsLatest: $model.floatingFollowsLatest, floatingOpacity: model.settings.floatingOpacity,
+                               captionMode: model.settings.floatingCaptionMode,
+                               hasMoreHistory: model.hasMoreFloatingCaptions,
+                               onLoadMore: { model.loadMoreFloatingCaptions() }, onDelete: nil)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.vertical, hasRoomForHistory ? 6 : 3)
         }
     }
+
+    private var modePicker: some View {
+        Menu {
+            Picker("字幕模式", selection: Binding(get: { model.settings.floatingCaptionMode }, set: {
+                model.settings.floatingCaptionMode = $0
+                model.settings.save()
+            })) {
+                ForEach(FloatingCaptionMode.allCases) { Text($0.title).tag($0) }
+            }.pickerStyle(.inline)
+        } label: {
+            Text(model.settings.floatingCaptionMode.title).font(.system(size: 11, weight: .medium))
+        }.menuStyle(.borderlessButton).fixedSize().help("字幕模式").accessibilityLabel("字幕模式")
+    }
+
+    private var followButton: some View {
+        Button { model.floatingFollowsLatest = true } label: {
+            Image(systemName: "arrow.down.to.line")
+        }.help("回到最新字幕").accessibilityLabel("回到最新字幕")
+    }
+
+    private var pinButton: some View {
+        Button {
+            model.settings.floatingAlwaysOnTop.toggle()
+            model.updateFloatingAppearance()
+        } label: {
+            Image(systemName: model.settings.floatingAlwaysOnTop ? "pin.fill" : "pin")
+                .foregroundStyle(model.settings.floatingAlwaysOnTop ? Palette.accent : Palette.muted)
+        }.help(model.settings.floatingAlwaysOnTop ? "取消置顶" : "始终置顶").accessibilityLabel("始终置顶")
+    }
+
+    private func opacityControl(width: CGFloat) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "circle.lefthalf.filled")
+            Slider(value: opacity, in: 0...1).frame(width: width).controlSize(.mini)
+                .help("背景透明度").accessibilityLabel("背景透明度")
+        }.font(.system(size: 10)).foregroundStyle(Palette.muted).fixedSize()
+    }
+
+    private var fontControls: some View {
+        HStack(spacing: 4) {
+            Button { changeFont(-2) } label: { Image(systemName: "textformat.size.smaller") }.help("减小字幕字号")
+                .disabled(model.settings.floatingFontSize <= 12)
+            Text("\(Int(model.settings.floatingFontSize))").monospacedDigit().frame(width: 16)
+            Button { changeFont(2) } label: { Image(systemName: "textformat.size.larger") }.help("增大字幕字号")
+                .disabled(model.settings.floatingFontSize >= 48)
+        }.font(.system(size: 10)).buttonStyle(.plain).foregroundStyle(Palette.muted).fixedSize()
+    }
+
     private func changeFont(_ delta: Double) {
         model.settings.floatingFontSize = min(48, max(12, model.settings.floatingFontSize + delta))
         model.updateFloatingAppearance()

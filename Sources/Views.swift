@@ -169,8 +169,10 @@ private struct WorkspaceView: View {
         .tint(Palette.accent)
         .frame(minWidth: 720, minHeight: 500)
         .preferredColorScheme(.light)
-        .sheet(isPresented: $model.choosingMeetingDomains) {
-            MeetingDomainSelectionView(model: model)
+        .sheet(isPresented: Binding(get: { model.showingStartSessionPrompt }, set: { presented in
+            if !presented { model.cancelStartSession() }
+        })) {
+            StartSessionView(model: model)
         }
         .onAppear { model.loadSecrets(); model.offerWalkthrough() }
     }
@@ -237,31 +239,98 @@ struct MeetingDomainGrid: View {
     }
 }
 
-struct MeetingDomainSelectionView: View {
+private struct StartSessionView: View {
     @ObservedObject var model: AppModel
+    private let shortcuts = [0, 30, 60, 90, 120]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            HStack(spacing: 12) {
-                Image(systemName: "books.vertical").font(.system(size: 23)).foregroundStyle(Palette.accent)
-                    .frame(width: 48, height: 48).background(Palette.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 13))
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("本次会议的专业领域").font(.system(size: 20, weight: .semibold))
-                    Text("选择词库分区，可多选。").font(.system(size: 12)).foregroundStyle(Palette.muted)
-                }
+        VStack(alignment: .leading, spacing: 16) {
+            Text("开始翻译").font(.system(size: 20, weight: .semibold))
+            VStack(alignment: .leading, spacing: 8) {
+                SmallLabel(title: "预计使用时长")
+                HStack(spacing: 6) {
+                    ForEach(shortcuts, id: \.self) { minutes in
+                        let selected = model.selectedDurationMinutes == minutes
+                        Button { model.selectedDurationMinutes = minutes } label: {
+                            Text(minutes == 0 ? "不限" : "\(minutes) 分钟")
+                                .font(.system(size: 12, weight: .medium)).fixedSize()
+                                .padding(.horizontal, 9).padding(.vertical, 6)
+                                .foregroundStyle(selected ? Palette.accent : Palette.muted)
+                                .background(selected ? Palette.accent.opacity(0.12) : Palette.canvas, in: Capsule())
+                        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                    Spacer(minLength: 4)
+                    Button("−30 分") { changeDuration(by: -30) }
+                        .disabled(model.selectedDurationMinutes == 0)
+                    Button("+30 分") { changeDuration(by: 30) }
+                        .disabled(model.selectedDurationMinutes >= 360)
+                }.controlSize(.small)
+                Text(model.selectedDurationMinutes == 0 ? "不限时长" : "预计 \(model.selectedDurationMinutes) 分钟")
+                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(Palette.muted)
+                    .animation(.easeOut(duration: 0.18), value: model.selectedDurationMinutes)
             }
-            ScrollView {
-                MeetingDomainGrid(domains: model.terminologyDomainIDs, selection: $model.meetingDomainSelection)
-            }.frame(maxHeight: 260)
+            if model.choosingMeetingDomains {
+                SmallLabel(title: "专业领域")
+                ScrollView {
+                    MeetingDomainGrid(domains: model.terminologyDomainIDs, selection: $model.meetingDomainSelection)
+                }.frame(height: 214)
+            }
             HStack {
-                Text(model.meetingDomainSelection.isEmpty ? "普通翻译" : "已选 \(model.meetingDomainSelection.count) 个领域")
-                    .font(.system(size: 11)).foregroundStyle(Palette.muted)
                 Spacer()
-                Button("取消") { model.choosingMeetingDomains = false }.keyboardShortcut(.cancelAction)
-                Button("开始收音") { model.confirmMeetingDomains() }.buttonStyle(.borderedProminent).tint(Palette.accent).keyboardShortcut(.defaultAction)
+                Button("取消") { model.cancelStartSession() }.keyboardShortcut(.cancelAction)
+                Button("开始翻译") { model.confirmStartSession() }
+                    .buttonStyle(.borderedProminent).tint(Palette.accent).keyboardShortcut(.defaultAction)
             }
-        }.padding(28).frame(width: 520).fixedSize(horizontal: false, vertical: true)
-            .foregroundStyle(Palette.ink).background(.white).preferredColorScheme(.light)
+        }.padding(22).frame(width: 510).fixedSize(horizontal: false, vertical: true)
+            .foregroundStyle(Palette.ink).background(.regularMaterial).preferredColorScheme(.light)
+    }
+
+    private func changeDuration(by delta: Int) {
+        model.selectedDurationMinutes = min(360, max(0, model.selectedDurationMinutes + delta))
+    }
+}
+
+struct SessionCountdown: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.captionSurfaceOpacity) private var surfaceOpacity
+
+    var body: some View {
+        if model.isRunning {
+            HStack(spacing: 4) {
+                if let seconds = model.sessionRemainingSeconds {
+                    let tint = seconds <= 300 ? Color(red: 0.59, green: 0.36, blue: 0.12) : Palette.muted
+                    Text(formatted(seconds)).font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(tint).padding(.horizontal, 5).padding(.vertical, 3)
+                        .background(tint.opacity(0.11 * surfaceOpacity), in: Capsule())
+                        .accessibilityLabel("剩余时间")
+                        .accessibilityValue(formatted(seconds))
+                        .animation(.easeOut(duration: 0.18), value: seconds <= 300)
+                }
+                Menu {
+                    ForEach([15, 30, 60], id: \.self) { minutes in
+                        Button("+\(minutes) 分钟") { model.extendSessionTimer(minutes: minutes) }
+                    }
+                    if model.sessionTimerEndAt != nil {
+                        Divider()
+                        Button("改为不限时长") { model.extendSessionTimer(minutes: 0) }
+                    }
+                } label: {
+                    Image(systemName: model.sessionTimerEndAt == nil ? "timer" : "plus.circle")
+                        .font(.system(size: 12)).foregroundStyle(Palette.muted)
+                }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help(model.sessionTimerEndAt == nil ? "设定时长" : "延长时长")
+                    .accessibilityLabel(model.sessionTimerEndAt == nil ? "设定时长" : "延长时长")
+            }.fixedSize()
+        }
+    }
+
+    private func formatted(_ seconds: Int) -> String {
+        let hours = seconds / 3600
+        let minutes = seconds / 60 % 60
+        let tail = seconds % 60
+        return hours > 0
+            ? String(format: "%d:%02d:%02d", hours, minutes, tail)
+            : String(format: "%02d:%02d", minutes, tail)
     }
 }
 
@@ -412,7 +481,12 @@ struct MeetingView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             SpokenMeetingStatus(playback: model.spoken, available: true) {
-                model.section = "语音播报"
+                if model.settings.liveTranslationProvider == .aliyun {
+                    model.section = "翻译设置"
+                    model.focusLiveTranslateVoice()
+                } else {
+                    model.section = "语音播报"
+                }
             }
         }
     }
@@ -531,7 +605,7 @@ struct MeetingView: View {
     }
 
     private var controlBar: some View {
-        HStack(spacing: 8 + 6 * layout.density) {
+        HStack(spacing: layout.narrowControlBar ? 6 : 8 + 6 * layout.density) {
             if !layout.narrowControlBar {
                 AudioLevelMeter(presentation: model.audioLevel, running: model.isRunning, density: layout.density)
                     .accessibilityHidden(true)
@@ -543,23 +617,25 @@ struct MeetingView: View {
                 .fixedSize().animation(.easeOut(duration: 0.18), value: model.floatingVisible)
             VisionAssistQuickControl(model: model)
             Spacer(minLength: 4)
+            SessionCountdown(model: model)
             if model.pendingCount > 0 {
                 Button { model.retryPending() } label: { Image(systemName: "arrow.clockwise") }
                     .help("重试待处理内容").buttonStyle(.plain).foregroundStyle(Palette.accent)
             }
-            Button { if model.isRunning { model.stop() } else { model.stylePreview = false; model.start() } } label: {
-                HStack(spacing: 9) {
+            Button { if model.isRunning { model.stop() } else { model.start() } } label: {
+                HStack(spacing: layout.narrowControlBar ? 6 : 9) {
                     Image(systemName: model.isRunning ? "stop.fill" : "play.fill")
                     Text(model.isStarting ? "正在准备…" : model.isStopping ? "正在停止…" : model.isRunning ? "结束收音" : "开始翻译")
                 }.font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                    .fixedSize().padding(.horizontal, 14 + 6 * layout.density).padding(.vertical, 9 + 3 * layout.density)
+                    .fixedSize().padding(.horizontal, layout.narrowControlBar ? 12 : 14 + 6 * layout.density).padding(.vertical, 9 + 3 * layout.density)
             }.buttonStyle(InteractiveButtonStyle(lift: true, fill: model.isRunning ? Palette.ink : Palette.accent))
                 .animation(.easeOut(duration: 0.18), value: model.isRunning)
                 .disabled(model.isStarting || model.isStopping || model.installingAppleLanguage || model.downloadingWhisper)
                 .keyboardShortcut(.return, modifiers: .command)
-        }.padding(10 + 5 * layout.density)
+        }.padding(layout.narrowControlBar ? 9 : 10 + 5 * layout.density)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Palette.line, lineWidth: 0.75).allowsHitTesting(false))
+            .overlay { ControlBarSeasonalOverlay(mode: model.settings.seasonalEffect) }
     }
     private var engineTitle: String {
         switch model.settings.liveTranslationProvider {
@@ -869,6 +945,7 @@ struct TranslationSettingsView: View {
     @ObservedObject var model: AppModel
     @StateObject private var form = TranslationSettingsState()
     private let lastCloudProviderKey = "recognition.lastCloudProvider"
+    private static let voiceRowID = "live-translate-voice"
 
     var body: some View {
         VStack(spacing: 0) {
@@ -887,24 +964,39 @@ struct TranslationSettingsView: View {
             }.padding(4).background(Palette.sidebar.opacity(0.72), in: RoundedRectangle(cornerRadius: 13))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 28).padding(.top, 20).padding(.bottom, 16)
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 16) {
-                    if model.secretsLoading {
-                        hint("请在 macOS 提示中允许读取已保存的密钥。")
-                    } else if model.keychainNeedsAccess {
-                        HStack {
-                            hint("尚未读取密钥，请允许访问钥匙串后重试。")
-                            Button("重新读取") { model.loadSecrets() }
+            ScrollViewReader { proxy in
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if model.secretsLoading {
+                            hint("请在 macOS 提示中允许读取已保存的密钥。")
+                        } else if model.keychainNeedsAccess {
+                            HStack {
+                                hint("尚未读取密钥，请允许访问钥匙串后重试。")
+                                Button("重新读取") { model.loadSecrets() }
+                            }
                         }
-                    }
-                    if !model.notice.isEmpty { NoticeBar(text: model.notice) { model.notice = "" } }
-                    switch form.tab {
-                    case .recognition: recognitionPanel
-                    case .translation: translationPanel
-                    case .terminology: terminologyPanel
-                    case .display: displayPanel
-                    }
-                }.padding(.horizontal, 28).padding(.bottom, 24)
+                        if !model.notice.isEmpty { NoticeBar(text: model.notice) { model.notice = "" } }
+                        switch form.tab {
+                        case .recognition:
+                            recognitionPanel.task(id: model.liveTranslateVoiceFocusRequest) {
+                                guard let request = model.liveTranslateVoiceFocusRequest else { return }
+                                await Task.yield()
+                                guard !Task.isCancelled, model.liveTranslateVoiceFocusRequest == request,
+                                      model.settings.liveTranslationProvider == .aliyun else { return }
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    proxy.scrollTo(Self.voiceRowID, anchor: .center)
+                                }
+                                model.didFocusLiveTranslateVoice(request)
+                            }
+                        case .translation: translationPanel
+                        case .terminology: terminologyPanel
+                        case .display: displayPanel
+                        }
+                    }.padding(.horizontal, 28).padding(.bottom, 24)
+                }
+                .onChange(of: model.liveTranslateVoiceFocusRequest, initial: true) {
+                    if model.liveTranslateVoiceFocusRequest != nil { form.tab = .recognition }
+                }
             }
             HStack(spacing: 12) {
                 if form.tab == .recognition || form.tab == .translation {
@@ -1032,6 +1124,7 @@ struct TranslationSettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Link("阿里云百炼控制台（\(model.settings.liveTranslateRegion.shortTitle)） ↗", destination: model.settings.liveTranslateRegion.consoleURL)
                     .font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.accent)
+                GuideButton(model: model, topic: .aliyun)
                 Link("Qwen3.8 LiveTranslate 官方说明 ↗", destination: URL(string: "https://help.aliyun.com/zh/model-studio/qwen3-5-livetranslate-flash-realtime")!)
                     .font(.system(size: 11)).foregroundStyle(Palette.accent)
             }
@@ -1039,7 +1132,7 @@ struct TranslationSettingsView: View {
     }
 
     private var aliyunVoiceFields: some View {
-        SettingsRow(title: "云端语音播报") {
+        SettingsRow(title: "播报音色") {
             VStack(alignment: .leading, spacing: 10) {
                 Toggle("克隆发言人音色", isOn: $model.settings.liveTranslateVoiceClone)
                     .toggleStyle(.switch).disabled(model.languageSelectionLocked)
@@ -1053,6 +1146,14 @@ struct TranslationSettingsView: View {
                 }
             }
         }
+        .padding(8).padding(.horizontal, -8)
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Palette.accent.opacity(model.highlightLiveTranslateVoice ? 0.56 : 0), lineWidth: 1.25)
+                .allowsHitTesting(false)
+        }
+        .animation(.easeOut(duration: 0.2), value: model.highlightLiveTranslateVoice)
+        .id(Self.voiceRowID)
     }
 
     @ViewBuilder private var sonioxFields: some View {
@@ -1063,6 +1164,7 @@ struct TranslationSettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Link("Soniox 控制台 ↗", destination: URL(string: "https://console.soniox.com")!)
                 Link("实时翻译文档 ↗", destination: URL(string: "https://docs.soniox.com/translation/stt-translation/rt-translation")!)
+                GuideButton(model: model, topic: .soniox)
             }.font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.accent)
         }
     }
@@ -1340,6 +1442,14 @@ struct TranslationSettingsView: View {
             }
             SettingsRow(title: "双语显示") {
                 Toggle("同时显示原文", isOn: $model.settings.showOriginal).toggleStyle(.switch)
+            }
+            SettingsRow(title: "季节氛围") {
+                Picker("季节氛围", selection: Binding(get: { model.settings.seasonalEffect }, set: {
+                    model.settings.seasonalEffect = $0
+                    model.settings.save()
+                })) {
+                    ForEach(SeasonalEffectMode.allCases) { Text($0.title).tag($0) }
+                }.labelsHidden().fixedSize()
             }
             separator
             VStack(alignment: .leading, spacing: 10) {

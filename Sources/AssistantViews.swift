@@ -22,6 +22,7 @@ struct AssistantButtons: View {
     @Environment(\.captionSurfaceOpacity) private var surfaceOpacity
     @StateObject private var customState = CustomAskState()
     var compact = false
+    var iconsOnly = false
     private let presetMinutes = [5, 10, 15, 30, 60]
 
     var body: some View {
@@ -78,11 +79,11 @@ struct AssistantButtons: View {
     }
 
     private func actionLabel(_ action: AssistantAction, fullWidth: Bool) -> some View {
-        let emphasized = action == .answer || (action == .custom && customState.showing)
+        let emphasized = action == .custom && customState.showing
         let title = action == .preset ? presetTitle : action.title
         return HStack(spacing: 5) {
             Image(systemName: action.icon).font(.system(size: 11)).frame(width: 13).accessibilityHidden(true)
-            Text(title).lineLimit(1).truncationMode(.tail)
+            if !iconsOnly { Text(title).lineLimit(1).truncationMode(.tail) }
         }
             .font(.system(size: compact ? 11 : 12, weight: .medium))
             .fixedSize(horizontal: compact && action != .preset, vertical: true)
@@ -92,6 +93,7 @@ struct AssistantButtons: View {
             .background((emphasized ? Palette.accent.opacity(0.10) : Palette.canvas).opacity(surfaceOpacity),
                         in: RoundedRectangle(cornerRadius: 9))
             .animation(.easeOut(duration: 0.18), value: emphasized)
+            .accessibilityLabel(title)
     }
 
     private var customAskPopover: some View {

@@ -24,25 +24,44 @@ import Foundation
         let model = AppModel(store: store, settings: preferences, startBackgroundWork: false)
         model.rememberMeetingDomains(["statistics", "business", "statistics"])
         model.start()
-        check(model.choosingMeetingDomains && !model.isRunning && !model.isStarting, "start opens domain selection before audio capture")
+        check(model.showingStartSessionPrompt && model.choosingMeetingDomains && !model.isRunning && !model.isStarting,
+              "start opens a single duration and domain prompt before audio capture")
+        check(model.selectedDurationMinutes == 0, "duration defaults to unlimited")
+        model.selectedDurationMinutes = 60
         check(model.meetingDomainSelection == ["business", "statistics"], "start preselects remembered domains")
         model.meetingDomainSelection = ["law"]
-        model.choosingMeetingDomains = false
+        model.cancelStartSession()
         check(model.settings.terminologyDomains == ["business", "statistics"], "cancel leaves preferred domains unchanged")
         model.start()
         check(model.choosingMeetingDomains && model.meetingDomainSelection == ["business", "statistics"], "every start asks again with saved choices")
+        check(model.selectedDurationMinutes == 0, "a new prompt resets the duration")
         model.meetingDomainSelection = ["law"]
-        model.confirmMeetingDomains()
+        model.confirmStartSession()
         check(!model.choosingMeetingDomains && model.settings.terminologyDomains == ["law"] && !model.isRunning, "confirm remembers choices before the provider preflight")
         model.start()
         check(model.meetingDomainSelection == ["law"], "confirmed choices are preselected next time")
-        model.choosingMeetingDomains = false
+        model.cancelStartSession()
+        model.settings.liveTranslationProvider = .aliyun
+        model.start()
+        check(model.showingStartSessionPrompt && !model.choosingMeetingDomains && !model.isStarting,
+              "live translation still asks for duration")
+        model.cancelStartSession()
+        model.settings.liveTranslationProvider = .off
         check(model.captions.count == 200 && model.allCaptions.count == 349, "floating has all text beyond main display cap")
         let export = TranscriptExport.render(model.jobs)
         check(export.contains("原文：Source 0\n译文：译文 0") && export.contains("原文：Source 348\n译文：（待翻译）"), "TXT includes earliest original/translation and pending placeholder")
         check(export.components(separatedBy: "原文：").count - 1 == 349, "TXT does not truncate at 200 or 300")
         let oldEpoch = model.currentCaptureEpoch
         model.isRunning = true // A clear must work during capture and pending translation.
+        model.extendSessionTimer(minutes: 15)
+        let firstDeadline = model.sessionTimerEndAt
+        check(firstDeadline != nil && model.sessionRemainingSeconds == 900, "running without a timer can set one")
+        model.extendSessionTimer(minutes: 30)
+        check(model.sessionTimerEndAt?.timeIntervalSince(firstDeadline ?? .distantPast) == 1800,
+              "extension adds time to the current deadline")
+        model.extendSessionTimer(minutes: 0)
+        check(model.sessionTimerEndAt == nil && model.sessionRemainingSeconds == nil, "extension can remove the timer")
+        model.extendSessionTimer(minutes: 15)
         await model.clearRecords()
         check(model.visibleJobs.isEmpty && model.allCaptions.isEmpty && model.pendingCount == 0, "clear hides history, floating and pending queue while running")
         check(model.isRunning && model.currentCaptureEpoch != oldEpoch, "clear keeps capture running and invalidates old audio")
@@ -93,7 +112,21 @@ import Foundation
         check(try! settingsEncoder.encode(reopened.settings) == configurationBeforeTour && reopened.jobs.map(\.id) == recordsBeforeTour, "guide does not change settings or records")
         let missingKeyExists = try SecretStore.contains("test-missing-assistant-key-\(UUID())")
         check(!missingKeyExists, "metadata lookup safely reports an absent key")
+        reopened.isRunning = true
+        reopened.extendSessionTimer(minutes: 15)
+        guard let deadline = reopened.sessionTimerEndAt else { throw BridgeError("Missing test deadline") }
+        reopened.refreshSessionTimer(now: deadline.addingTimeInterval(-0.2))
+        check(reopened.isRunning && reopened.sessionRemainingSeconds == 1, "a fractional remaining second does not stop early")
+        reopened.refreshSessionTimer(now: deadline)
+        check(!reopened.isRunning && reopened.sessionTimerEndAt == nil && reopened.sessionRemainingSeconds == nil,
+              "the deadline stops capture and clears the countdown")
+        check(reopened.notice == "已到达预计使用时长，已自动结束翻译。", "automatic stop explains why capture ended")
+        for _ in 0..<100 where reopened.isStopping {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        check(!reopened.isStopping, "automatic stop completes the regular shutdown path")
         await model.shutdown(); await reopened.shutdown()
+        check(model.sessionTimerEndAt == nil && model.sessionRemainingSeconds == nil, "shutdown clears the timer")
         print("PASS: \(checks) record behavior checks — no real records, audio or API used")
     }
 }

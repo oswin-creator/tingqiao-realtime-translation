@@ -14,6 +14,35 @@ import Foundation
         let update=BluetoothWire.update(previous:nil,latest:snapshot,stream:stream,message:7)!
         check(update.kind=="snapshot" && update.captions.count==1,"initial snapshot")
         check(BluetoothWire.update(previous:snapshot,latest:snapshot,stream:stream,message:8)==nil,"unchanged state not retransmitted")
+        check(BluetoothWire.timerExtendMinutes("EXTEND:30") == 30, "accept timer extension")
+        check(BluetoothWire.timerExtendMinutes("EXTEND:0") == 0, "accept timer cancellation")
+        check(BluetoothWire.timerExtendMinutes("EXTEND:-1") == -1 && BluetoothWire.timerExtendMinutes("EXTEND:360") == 360,
+              "accept both command bounds")
+        for command in ["EXTEND:", "EXTEND:361", "EXTEND:-2", "EXTEND:30:0", "ACK:30"] {
+            check(BluetoothWire.timerExtendMinutes(command) == nil, "reject invalid timer command: \(command)")
+        }
+        var timed = snapshot
+        timed.timerEndAt = 1900
+        timed.serverNow = 100
+        let timerPatch = BluetoothWire.update(previous: snapshot, latest: timed, stream: stream, message: 8)
+        check(timerPatch?.kind == "patch" && timerPatch?.captions.isEmpty == true &&
+              timerPatch?.timerEndAt == 1900 && timerPatch?.serverNow == 100, "timer alone can produce a patch")
+        timed.serverNow = 101
+        check(BluetoothWire.update(previous: timed, latest: snapshot, stream: stream, message: 9)?.kind == "patch",
+              "clearing the timer produces a patch")
+        var clockOnly = timed
+        clockOnly.serverNow = 102
+        check(BluetoothWire.update(previous: timed, latest: clockOnly, stream: stream, message: 9) == nil,
+              "server clock alone does not produce a patch")
+        let encodedTimed = try JSONEncoder().encode(timed)
+        let decodedTimed = try JSONDecoder().decode(PhoneSnapshot.self, from: encodedTimed)
+        check(decodedTimed.timerEndAt == 1900 && decodedTimed.serverNow == 101, "phone timer timestamps round-trip")
+        let encodedUnlimited = try JSONEncoder().encode(snapshot)
+        let unlimitedJSON = try JSONSerialization.jsonObject(with: encodedUnlimited) as? [String: Any]
+        let decodedUnlimited = try JSONDecoder().decode(PhoneSnapshot.self, from: encodedUnlimited)
+        check(unlimitedJSON?["timerEndAt"] == nil && unlimitedJSON?["serverNow"] == nil &&
+              decodedUnlimited.timerEndAt == nil && decodedUnlimited.serverNow == nil,
+              "old snapshots decode with no timer and unlimited mode omits both timestamps")
         var translated=snapshot;translated.captions[0].translated="新的译文"
         let patch=BluetoothWire.update(previous:snapshot,latest:translated,stream:stream,message:8)!
         check(patch.kind=="patch" && patch.captions[0].translated=="新的译文","translation update sends only changed caption")

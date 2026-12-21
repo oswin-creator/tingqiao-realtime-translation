@@ -24,7 +24,7 @@ struct TingQiaoApp: App {
     @StateObject private var model = AppModel()
     @NSApplicationDelegateAdaptor(ApplicationDelegate.self) var delegate
     var body: some Scene {
-        WindowGroup("听桥") {
+        WindowGroup("听桥", id: "main") {
             MainView(model: model).onAppear { delegate.model = model }
         }.windowStyle(.hiddenTitleBar).defaultSize(width: 1120, height: 740)
             .commands {
@@ -36,14 +36,40 @@ struct TingQiaoApp: App {
                 }
             }
         MenuBarExtra("听桥", systemImage: model.isRunning ? "waveform.circle.fill" : "waveform.circle") {
-            Text(model.status)
-            Button(model.isRunning ? "结束收音" : "开始翻译") { if model.isRunning { model.stop() } else { model.start() } }.disabled(model.isStarting || model.isStopping)
-            Button("显示主窗口") {
-                NSApplication.shared.activate(ignoringOtherApps: true)
-                NSApplication.shared.windows.first { $0.title == "听桥" }?.makeKeyAndOrderFront(nil)
+            MeetingMenu(model: model)
+        }
+    }
+}
+
+private struct MeetingMenu: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Text(model.status)
+        Button(model.isRunning ? "结束收音" : "开始翻译") {
+            if model.isRunning {
+                model.stop()
+            } else {
+                if mainWindow == nil { showMainWindow() }
+                model.start()
             }
-            Divider()
-            Button("退出听桥") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
+        }.disabled(model.languageSelectionLocked && !model.isRunning)
+        Button("显示主窗口", action: showMainWindow)
+        Divider()
+        Button("退出听桥") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
+    }
+
+    private var mainWindow: NSWindow? {
+        NSApplication.shared.windows.first { $0.title == "听桥" }
+    }
+
+    private func showMainWindow() {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        if let mainWindow {
+            mainWindow.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow(id: "main")
         }
     }
 }

@@ -9,17 +9,18 @@ struct MeetingCaptionList: NSViewRepresentable {
     let reading: SpokenReadingState
     @Binding var followsLatest: Bool
     var floatingOpacity: Double? = nil
+    var captionMode: FloatingCaptionMode? = nil
     var hasMoreHistory: Bool = false
     var onLoadMore: (() -> Void)? = nil
     let onDelete: ((UUID) -> Void)?
 
     func makeNSView(context: Context) -> MeetingCaptionScrollView {
-        MeetingCaptionScrollView(reading: reading, isFloating: floatingOpacity != nil)
+        MeetingCaptionScrollView(reading: reading, isFloating: floatingOpacity != nil || captionMode != nil)
     }
 
     func updateNSView(_ view: MeetingCaptionScrollView, context: Context) {
         let follow = $followsLatest
-        view.update(captions: captions, style: .init(showOriginal: showOriginal, fontSize: fontSize, floatingOpacity: floatingOpacity),
+        view.update(captions: captions, style: .init(showOriginal: showOriginal, fontSize: fontSize, floatingOpacity: floatingOpacity, captionMode: captionMode),
                     followsLatest: followsLatest, hasMoreHistory: hasMoreHistory,
                     onFollowChanged: { value in
                         if follow.wrappedValue != value { follow.wrappedValue = value }
@@ -33,6 +34,7 @@ final class MeetingCaptionScrollView: NSScrollView, NSTableViewDataSource, NSTab
         var showOriginal = true
         var fontSize = 24.0
         var floatingOpacity: Double? = nil
+        var captionMode: FloatingCaptionMode? = nil
     }
 
     private let table = NSTableView()
@@ -229,8 +231,8 @@ final class MeetingCaptionScrollView: NSScrollView, NSTableViewDataSource, NSTab
         var onDelete: (() -> Void)?
 
         var body: some View {
-            if let opacity = style.floatingOpacity {
-                floatingCard(opacity: opacity)
+            if style.floatingOpacity != nil || style.captionMode != nil {
+                floatingCard(opacity: style.floatingOpacity ?? 1)
                     .padding(.horizontal, 10)
                     .frame(width: width, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
@@ -252,11 +254,13 @@ final class MeetingCaptionScrollView: NSScrollView, NSTableViewDataSource, NSTab
 
         @ViewBuilder
         private func floatingCard(opacity: Double) -> some View {
+            let showsOriginal = style.captionMode == .bilingual || (style.captionMode == nil &&
+                (style.showOriginal || caption.isDraft == true || caption.translated.isEmpty))
             let card = VStack(alignment: .leading, spacing: 4) {
-                if !caption.original.isEmpty && (style.showOriginal || caption.isDraft == true || caption.translated.isEmpty) {
+                if showsOriginal && !caption.original.isEmpty {
                     Text(caption.original).font(.system(size: max(11, style.fontSize * 0.62))).foregroundStyle(Palette.muted)
                 }
-                Text(caption.displayText)
+                Text(primaryText)
                     .font(.system(size: style.fontSize, weight: .medium)).foregroundStyle(Palette.ink)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 7)
                 .background(.white.opacity(0.78 * opacity), in: RoundedRectangle(cornerRadius: 10))
@@ -264,6 +268,16 @@ final class MeetingCaptionScrollView: NSScrollView, NSTableViewDataSource, NSTab
                 card
             } else {
                 card.textSelection(.enabled)
+            }
+        }
+        private var primaryText: String {
+            switch style.captionMode {
+            case .originalOnly:
+                return caption.original.isEmpty ? "正在识别…" : caption.original
+            case .translationOnly:
+                return caption.translated.isEmpty ? (caption.original.isEmpty ? caption.displayText : caption.original) : caption.translated
+            case .bilingual, nil:
+                return caption.displayText
             }
         }
     }

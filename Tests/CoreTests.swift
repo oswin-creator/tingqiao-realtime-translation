@@ -25,6 +25,7 @@ struct CoreTests {
         if !value() { fatalError("FAIL: \(message)") }
     }
     @MainActor static func main() async throws {
+        try presentationSettingsTests()
         let root = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("core-\(UUID())")
         let store = try SessionStore(root: root)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -105,9 +106,47 @@ struct CoreTests {
         check(cloud == "Guten Morgen", "official Google parse")
 
         try await contextTests(session: session)
-        try audioTests(store: store)
-        try await phoneTests()
-        print("PASS: \(checks) checks — settings migration, translation context, persistence, audio segmentation, phone pairing")
+        if !CommandLine.arguments.contains("--unit-only") {
+            try audioTests(store: store)
+            try await phoneTests()
+        }
+        print("PASS: \(checks) core checks")
+    }
+
+    static func presentationSettingsTests() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let legacy = try decoder.decode(AppSettings.self, from: Data("{}".utf8))
+        check(legacy.floatingCaptionMode == .bilingual, "old settings default to bilingual captions")
+        check(legacy.seasonalEffect == .auto, "old settings default to automatic seasons")
+        check(legacy.guideFontSize == 13 && legacy.guideAlwaysOnTop, "old settings get guide defaults")
+
+        for captionMode in FloatingCaptionMode.allCases {
+            for season in SeasonalEffectMode.allCases {
+                var settings = legacy
+                settings.floatingCaptionMode = captionMode
+                settings.seasonalEffect = season
+                settings.guideFontSize = 18
+                settings.guideAlwaysOnTop = false
+                let decoded = try decoder.decode(AppSettings.self, from: encoder.encode(settings))
+                check(decoded.floatingCaptionMode == captionMode && decoded.seasonalEffect == season,
+                      "caption and season choices round-trip")
+                check(decoded.guideFontSize == 18 && !decoded.guideAlwaysOnTop, "guide settings round-trip")
+            }
+        }
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let expected: [SeasonalEffectMode] = [
+            .winter, .winter, .spring, .spring, .spring, .summer,
+            .summer, .summer, .autumn, .autumn, .autumn, .winter
+        ]
+        for (index, season) in expected.enumerated() {
+            let date = calendar.date(from: DateComponents(year: 2026, month: index + 1, day: 15))!
+            check(SeasonalEffectMode.auto.resolved(for: date, calendar: calendar) == season, "season for month \(index + 1)")
+            check(SeasonalEffectMode.off.resolved(for: date, calendar: calendar) == .off, "off remains off")
+            check(SeasonalEffectMode.summer.resolved(for: date, calendar: calendar) == .summer, "manual season stays selected")
+        }
     }
 
     @MainActor static func contextTests(session: URLSession) async throws {
@@ -330,6 +369,31 @@ struct CoreTests {
         check((authorized as? HTTPURLResponse)?.statusCode == 200, "paired phone can read subtitles")
         let data = try JSONDecoder().decode(PhoneSnapshot.self, from: body)
         check(data.captions.first?.translated == "你好", "phone receives Chinese subtitles")
+
+        server.onTimerExtend = { [weak server] minutes in
+            var updated = data
+            updated.timerEndAt = minutes > 0 ? Double(minutes) * 60 + 100 : nil
+            updated.serverNow = updated.timerEndAt.map { _ in 100 }
+            server?.publish(updated)
+        }
+        var extend = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/timer/extend")!, timeoutInterval: 5)
+        extend.httpMethod = "POST"
+        extend.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        extend.httpBody = Data(#"{"minutes":30}"#.utf8)
+        let (_, deniedExtension) = try await URLSession.shared.data(for: extend)
+        check((deniedExtension as? HTTPURLResponse)?.statusCode == 401, "timer extension requires pairing")
+        extend.setValue(token, forHTTPHeaderField: "X-Pairing-Token")
+        let (timerBody, extended) = try await URLSession.shared.data(for: extend)
+        let timerState = try JSONDecoder().decode(PhoneSnapshot.self, from: timerBody)
+        check((extended as? HTTPURLResponse)?.statusCode == 200 && timerState.timerEndAt == 1900 && timerState.serverNow == 100,
+              "extension returns the updated timer immediately")
+        extend.httpBody = Data(#"{"minutes":361}"#.utf8)
+        let (_, invalidExtension) = try await URLSession.shared.data(for: extend)
+        check((invalidExtension as? HTTPURLResponse)?.statusCode == 400, "timer route rejects out-of-range minutes")
+        extend.httpBody = Data(#"{"minutes":0}"#.utf8)
+        let (cancelledBody, _) = try await URLSession.shared.data(for: extend)
+        let cancelled = try JSONDecoder().decode(PhoneSnapshot.self, from: cancelledBody)
+        check(cancelled.timerEndAt == nil && cancelled.serverNow == nil, "paired phone can clear the timer")
         server.publish(PhoneSnapshot(status: "准备就绪", running: false, captions: [], pending: 0))
         let (emptyBody, _) = try await URLSession.shared.data(for: request)
         let empty = try JSONDecoder().decode(PhoneSnapshot.self, from: emptyBody)
