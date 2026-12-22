@@ -14,6 +14,7 @@ struct PhoneSnapshot: Codable {
     var presetTitle: String? = nil
     var timerEndAt: Double? = nil
     var serverNow: Double? = nil
+    var toggleShortcut: String? = nil
 }
 
 final class PhoneServer {
@@ -28,6 +29,7 @@ final class PhoneServer {
     private var assistantReplies: [String: AssistantReply] = [:]
     private var assistantOrder: [String] = []
     var onTimerExtend: (@MainActor (Int) -> Void)?
+    var onRecordingAction: (@MainActor (String) -> Void)?
     var onReady: ((UInt16) -> Void)?
     var onError: ((String) -> Void)?
     var onAssistantRequest: ((AssistantRequest, @escaping (AssistantReply) -> Void) -> Void)?
@@ -142,6 +144,12 @@ final class PhoneServer {
             extendTimer(connection, body: body)
             return
         }
+        if first[1] == "/api/recording" {
+            guard headers["x-pairing-token"] == token else { send(connection, code: "401 Unauthorized", type: "text/plain", body: Data()); return }
+            guard first[0] == "POST" else { send(connection, code: "405 Method Not Allowed", type: "text/plain", body: Data()); return }
+            controlRecording(connection, body: body)
+            return
+        }
         if first[1].hasPrefix("/api/assistant/") {
             guard headers["x-pairing-token"] == token else { send(connection, code: "401 Unauthorized", type: "text/plain", body: Data()); return }
             respondToAssistant(connection, method: first[0], path: first[1], body: body)
@@ -179,6 +187,24 @@ final class PhoneServer {
         DispatchQueue.main.async {
             onTimerExtend?(request.minutes)
             // The callback enqueues the updated snapshot before this response.
+            self.queue.async {
+                guard self.token == connectionToken else { connection.cancel(); return }
+                self.send(connection, code: "200 OK", type: "application/json; charset=utf-8", body: self.snapshot)
+            }
+        }
+    }
+
+    private func controlRecording(_ connection: NWConnection, body: Data) {
+        struct RecordingCommand: Decodable { let action: String }
+        let action = (try? JSONDecoder().decode(RecordingCommand.self, from: body))?.action ?? "toggle"
+        guard ["toggle", "start", "stop"].contains(action) else {
+            send(connection, code: "400 Bad Request", type: "text/plain", body: Data())
+            return
+        }
+        let connectionToken = token
+        let onRecordingAction = onRecordingAction
+        DispatchQueue.main.async {
+            onRecordingAction?(action)
             self.queue.async {
                 guard self.token == connectionToken else { connection.cancel(); return }
                 self.send(connection, code: "200 OK", type: "application/json; charset=utf-8", body: self.snapshot)

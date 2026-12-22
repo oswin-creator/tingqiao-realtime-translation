@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import NaturalLanguage
 import Speech
 import SwiftUI
 
@@ -18,6 +19,7 @@ final class AppModel: ObservableObject {
     }
     @Published var visionStatusHint = ""
     private let screenVisionMonitor = ScreenVisionMonitor()
+    private var globalHotKey: GlobalHotKeyManager?
     @Published var jobs: [AudioJob] = []
     @Published var isRunning = false
     @Published var isStarting = false
@@ -370,6 +372,23 @@ final class AppModel: ObservableObject {
                 self.extendSessionTimer(minutes: minutes)
             }
         }
+        server.onRecordingAction = { [weak self] action in
+            guard let self, self.phoneEnabled else { return }
+            self.handleRemoteRecordingAction(action)
+        }
+        bluetooth.onRecordingAction = { [weak self] action in
+            Task { @MainActor in
+                guard let self, self.bluetoothEnabled else { return }
+                self.handleRemoteRecordingAction(action)
+            }
+        }
+        if backgroundWorkEnabled {
+            let manager = GlobalHotKeyManager { [weak self] in
+                self?.toggleRecordingSilently()
+            }
+            globalHotKey = manager
+            manager.register(settings.toggleRecordingShortcut)
+        }
         if CommandLine.arguments.contains("--ui-preview") || CommandLine.arguments.contains("--connection-check") {
             bluetooth.onDiagnostic = { print("[BLE test] " + $0); fflush(stdout) }
         }
@@ -547,6 +566,43 @@ final class AppModel: ObservableObject {
         cancelStartSession()
         stylePreview = false
         beginCapture(durationMinutes: minutes)
+    }
+
+    func startSilently() {
+        guard !languageSelectionLocked, !terminating else { return }
+        cancelStartSession()
+        stylePreview = false
+        beginCapture(durationMinutes: 0)
+    }
+
+    func toggleRecordingSilently() {
+        guard !isStarting, !isStopping, !terminating else { return }
+        if isRunning {
+            stop()
+        } else {
+            startSilently()
+        }
+    }
+
+    func handleRemoteRecordingAction(_ action: String) {
+        guard !isStarting, !isStopping, !terminating else { return }
+        switch action {
+        case "start":
+            if !isRunning { startSilently() }
+        case "stop":
+            if isRunning { stop() }
+        default:
+            toggleRecordingSilently()
+        }
+    }
+
+    func updateToggleRecordingShortcut(_ spec: HotKeySpec) {
+        settings.toggleRecordingShortcut = spec
+        settings.save()
+        if backgroundWorkEnabled {
+            globalHotKey?.register(spec)
+        }
+        publishPhone()
     }
 
     func extendSessionTimer(minutes: Int) {
@@ -960,6 +1016,12 @@ final class AppModel: ObservableObject {
             }
             persist()
             publishPhone()
+            if settings.liveTranslationProvider == .soniox,
+               !original.isEmpty,
+               translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !Self.looksAlreadyInTargetLanguage(original, target: settings.targetLanguage) {
+                backfillSonioxTranslation(id: id, original: original, settings: settings)
+            }
         case .audio(let pcm, let sampleRate, let audioEpoch, let captionID):
             _ = spoken.enqueueExternalAudio(pcm, sampleRate: sampleRate, epoch: audioEpoch, captionID: captionID)
         case .resetAudio(let audioEpoch):
@@ -973,6 +1035,86 @@ final class AppModel: ObservableObject {
         draftPreTranslateTask?.cancel()
         draftPreTranslateTask = nil
         lastDraftPreTranslatedText = ""
+    }
+
+    static func looksAlreadyInTargetLanguage(_ text: String, target: MeetingLanguage) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 4 else { return false }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(trimmed)
+        guard let dominant = recognizer.dominantLanguage else { return false }
+        switch target {
+        case .simplifiedChinese, .traditionalChinese:
+            return dominant == .simplifiedChinese || dominant == .traditionalChinese
+        default:
+            let targetPrefix = String(target.rawValue.prefix(2)).lowercased()
+            let dominantPrefix = String(dominant.rawValue.prefix(2)).lowercased()
+            return !targetPrefix.isEmpty && targetPrefix == dominantPrefix
+        }
+    }
+
+    static func inferredSourceLanguage(for text: String, fallback: String, target: MeetingLanguage) -> String {
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        if let dominant = recognizer.dominantLanguage {
+            switch dominant {
+            case .simplifiedChinese: return MeetingLanguage.simplifiedChinese.rawValue
+            case .traditionalChinese: return MeetingLanguage.traditionalChinese.rawValue
+            default:
+                let prefix = String(dominant.rawValue.prefix(2)).lowercased()
+                if let matched = MeetingLanguage.allCases.first(where: { String($0.rawValue.prefix(2)).lowercased() == prefix }) {
+                    return matched.rawValue
+                }
+            }
+        }
+        if fallback != target.rawValue { return fallback }
+        return target == .english ? MeetingLanguage.korean.rawValue : MeetingLanguage.english.rawValue
+    }
+
+    private func backfillSonioxTranslation(id: UUID, original: String, settings: AppSettings) {
+        guard backgroundWorkEnabled else { return }
+        let sourceLanguage = Self.inferredSourceLanguage(for: original, fallback: settings.language, target: settings.targetLanguage)
+        guard sourceLanguage != settings.targetLanguage.rawValue else { return }
+
+        var candidates: [(AppSettings, String)] = []
+        switch settings.provider {
+        case .custom:
+            if !settings.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !settings.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                candidates.append((settings, customKey))
+            }
+        case .googleCloud:
+            if !googleKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                candidates.append((settings, googleKey))
+            }
+        case .indexTranslate, .googleFree:
+            candidates.append((settings, ""))
+        }
+        for fallbackProvider in [TranslationProvider.indexTranslate, .googleFree] {
+            if !candidates.contains(where: { $0.0.provider == fallbackProvider }) {
+                var fallbackSettings = settings
+                fallbackSettings.provider = fallbackProvider
+                candidates.append((fallbackSettings, ""))
+            }
+        }
+
+        Task { @MainActor [weak self] in
+            var translatedResult: String?
+            for (candidateSettings, candidateKey) in candidates {
+                if let output = try? await TranslationClient(settings: candidateSettings, key: candidateKey).translate(
+                    original, language: sourceLanguage, targetLanguage: settings.targetLanguage
+                ), !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    translatedResult = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
+            guard let self, !self.terminating, let translatedResult,
+                  let index = self.jobs.firstIndex(where: { $0.id == id && $0.deletedAt == nil }),
+                  self.jobs[index].translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            self.jobs[index].translated = translatedResult
+            self.persist()
+            self.publishPhone()
+            self.enqueueLiveSpeech(id: id, text: translatedResult, language: settings.targetLanguage, complete: true)
+        }
     }
 
     private func scheduleDraftPreTranslation(id: UUID, text: String, language: String, targetLanguage: MeetingLanguage) {
@@ -1325,9 +1467,11 @@ final class AppModel: ObservableObject {
             return display
         }
         let defaultCaptions = Array(displayable.suffix(Self.captionPageSize))
+        let shortcutText = settings.toggleRecordingShortcut.displayText
         let snapshot = PhoneSnapshot(status: status, running: isRunning && !isReconnecting, captions: defaultCaptions, pending: pendingCount, totalCount: displayable.count, hasMore: displayable.count > defaultCaptions.count, presetTitle: assistantSettings.presetTitle,
                                      timerEndAt: sessionTimerEndAt?.timeIntervalSince1970,
-                                     serverNow: sessionTimerEndAt.map { _ in Date().timeIntervalSince1970 })
+                                     serverNow: sessionTimerEndAt.map { _ in Date().timeIntervalSince1970 },
+                                     toggleShortcut: shortcutText.isEmpty ? nil : shortcutText)
         server.publish(snapshot, allCaptions: displayable)
         if bluetoothEnabled { bluetooth.publish(snapshot, allCaptions: displayable) }
         diagnostics?.record(.phonePublishEnd)
@@ -2274,6 +2418,7 @@ final class AppModel: ObservableObject {
         }
     }
     func shutdown() async {
+        globalHotKey?.unregister()
         stopVisionAssist()
         if isRunning { recordSessionEnd(id: sessionID, at: Date()) }
         terminating = true; isRunning = false

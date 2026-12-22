@@ -218,6 +218,11 @@ public final class BleCaptionClient {
         if(!authenticated || gatt==null || control==null || minutes<0 || minutes>360 || writes.size()>30)return false;
         enqueue("EXTEND:"+minutes);return true;
     }
+    public boolean toggleRecording(String action){
+        if(!authenticated || gatt==null || control==null || writes.size()>30)return false;
+        String cmd="start".equals(action)?"REC:START":"stop".equals(action)?"REC:STOP":"REC:TOGGLE";
+        enqueue(cmd);return true;
+    }
     public boolean requestMore(int limit){
         if(!authenticated || gatt==null || control==null || limit<200 || writes.size()>30)return false;
         enqueue("MORE:"+limit);

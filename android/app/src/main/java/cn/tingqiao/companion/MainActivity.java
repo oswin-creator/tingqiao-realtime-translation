@@ -142,8 +142,14 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this); scroll.setBackgroundColor(BG);
         LinearLayout box = column(20, 28); scroll.addView(box);
         identity(box, "听桥 · 随身字幕", "连接 Mac，查看字幕和会议问答");
+        LinearLayout topLinks=new LinearLayout(this);topLinks.setGravity(android.view.Gravity.RIGHT | android.view.Gravity.CENTER_VERTICAL);
+        Button github=action("GitHub 项目 ↗"); github.setTextSize(12); github.setOnClickListener(v->updater.openGitHub(AppUpdater.REPO_URL));
         Button update=action("检查更新"); update.setTextSize(12); update.setOnClickListener(v->updater.check());
-        LinearLayout.LayoutParams updateParams=new LinearLayout.LayoutParams(dp(90),dp(36)); updateParams.gravity=android.view.Gravity.RIGHT; updateParams.topMargin=dp(10); box.addView(update,updateParams);
+        LinearLayout.LayoutParams ghParams=new LinearLayout.LayoutParams(dp(116),dp(36)); ghParams.rightMargin=dp(8);
+        topLinks.addView(github,ghParams);
+        topLinks.addView(update,new LinearLayout.LayoutParams(dp(90),dp(36)));
+        LinearLayout.LayoutParams topRowParams=new LinearLayout.LayoutParams(-1,-2); topRowParams.topMargin=dp(10);
+        box.addView(topLinks,topRowParams);
         addSpace(box,12);
         LinearLayout wifi = card(box);
         wifi.addView(text("Wi-Fi 连接", 17, INK, true));
@@ -336,6 +342,14 @@ public class MainActivity extends Activity {
         bleStatus.setIncludeFontPadding(false);
         LinearLayout statusRow=new LinearLayout(this);statusRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
         statusRow.addView(bleStatus,new LinearLayout.LayoutParams(0,-2,1));
+        bleShortcutHint=text("",10,MUTED,false);bleShortcutHint.setPadding(dp(4),0,dp(4),0);bleShortcutHint.setVisibility(View.GONE);
+        statusRow.addView(bleShortcutHint);
+        bleRecordButton=action("开始收音");bleRecordButton.setTextSize(11);
+        bleRecordButton.setOnClickListener(v->{
+            if(!ble.toggleRecording("toggle"))Toast.makeText(this,"请先等待蓝牙连接完成",Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams recParams=new LinearLayout.LayoutParams(dp(74),dp(32));recParams.leftMargin=dp(4);
+        statusRow.addView(bleRecordButton,recParams);
         bleTimerBar=new LinearLayout(this);bleTimerBar.setGravity(android.view.Gravity.CENTER_VERTICAL);
         bleTimer=text("",12,ACCENT,true);bleTimer.setPadding(dp(8),dp(4),dp(8),dp(4));bleTimer.setBackground(rounded(Color.rgb(235,234,255),12));bleTimerBar.addView(bleTimer);
         Button extend=action("+延长");extend.setOnClickListener(v->chooseBleExtension());bleTimerBar.addView(extend);bleTimerBar.setVisibility(View.GONE);statusRow.addView(bleTimerBar);header.addView(statusRow);
@@ -387,6 +401,8 @@ public class MainActivity extends Activity {
     }
 
     private Button blePresetButton;
+    private Button bleRecordButton;
+    private TextView bleShortcutHint;
     private void askBluetoothAssistant(String action) {
         if (assistantPanel == null || assistantPanel.busy()) return;
         assistantPanel.open(action.equals("answer") ? "帮我回答" : action.equals("explain") ? "解释刚才" : blePresetButton.getText().toString());
@@ -405,9 +421,20 @@ public class MainActivity extends Activity {
     private void applyBluetoothUpdate(JSONObject update){
         if(!blePage)return;
         try{
-            bleTimerEnd=update.optBoolean("running") && !update.isNull("timerEndAt") ? update.optDouble("timerEndAt") : null;
+            boolean live=update.optBoolean("running");
+            bleTimerEnd=live && !update.isNull("timerEndAt") ? update.optDouble("timerEndAt") : null;
             if(!update.isNull("serverNow") && update.optDouble("serverNow")!=bleLastServerNow){bleLastServerNow=update.optDouble("serverNow");bleClockOffset=(long)(bleLastServerNow*1000)-System.currentTimeMillis();}
             drawBleTimer();
+            if(bleRecordButton!=null){
+                bleRecordButton.setText(live?"结束收音":"开始收音");
+                bleRecordButton.setTextColor(live?Color.WHITE:ACCENT);
+                bleRecordButton.setBackground(live?rounded(INK,11):outlined(Color.rgb(248,247,255),11,Color.rgb(229,225,250)));
+            }
+            if(bleShortcutHint!=null){
+                String shortcut=update.optString("toggleShortcut","").trim();
+                bleShortcutHint.setText(shortcut);
+                bleShortcutHint.setVisibility(shortcut.isEmpty()?View.GONE:View.VISIBLE);
+            }
             String kind=update.getString("kind");if("snapshot".equals(kind)){bleCaptions.clear();bleCaptionLimit=Math.max(200,update.getJSONArray("captions").length());}else if(!"patch".equals(kind))throw new JSONException("invalid update");
             if(update.has("presetTitle") && blePresetButton != null){String title=update.optString("presetTitle", "").trim();blePresetButton.setText(title.isEmpty()?"预设提问":title);}
             if(update.has("hasMore"))bleHasMore=update.optBoolean("hasMore",false);
@@ -476,7 +503,7 @@ public class MainActivity extends Activity {
     }
     @Override public void onBackPressed(){ if(web!=null || blePage || bleScanPage)showPairing();else super.onBackPressed(); }
     @Override protected void onPause(){super.onPause();if(web!=null)web.onPause();}
-    @Override protected void onResume(){super.onResume();if(web!=null)web.onResume();if(ble!=null && blePage)ble.resume();}
+    @Override protected void onResume(){super.onResume();if(web!=null)web.onResume();if(ble!=null && blePage)ble.resume();updater.onResume();}
     @Override protected void onSaveInstanceState(Bundle state){super.onSaveInstanceState(state);updater.save(state);}
     @Override protected void onDestroy(){timerHandler.removeCallbacksAndMessages(null);updater.destroy();if(web!=null)web.destroy();if(ble!=null)ble.destroy();super.onDestroy();}
 }

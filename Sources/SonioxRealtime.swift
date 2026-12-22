@@ -102,12 +102,20 @@ struct SonioxTurnAssembler: Sendable {
 
     let targetLanguage: MeetingLanguage
     var softSplitMinChars: Int = 30
+    private(set) var translationProgressCount: Int = 0
     private var turn: Turn?
     private var followingSameLanguage: Turn?
     private var previousTranslatedTurn: Turn?
     private var draft: LiveTranslateAction?
     private var originalTail = ""
     private var translationTail = ""
+
+    var pendingUntranslatedOriginalCount: Int {
+        guard let turn, turn.needsTranslation,
+              turn.translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              translationTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
+        return turn.original.trimmingCharacters(in: .whitespacesAndNewlines).count
+    }
 
     var canSettleAmbiguity: Bool {
         guard let turn else { return false }
@@ -145,6 +153,9 @@ struct SonioxTurnAssembler: Sendable {
                     }
                 }
             } else if token.isTranslation {
+                if !token.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    translationProgressCount += 1
+                }
                 if token.isFinal {
                     translationTail = ""
                     if turn?.original.isEmpty != false, var previous = previousTranslatedTurn, originalTail.isEmpty {
@@ -230,6 +241,60 @@ struct SonioxTurnAssembler: Sendable {
         var actions = (commitTurn() ?? clearDraft()).map { [$0] } ?? []
         if let following { actions.append(action(for: following, isDraft: false)) }
         return actions
+    }
+
+    mutating func flushSplittingUntranslated(maxChars: Int = 120) -> [LiveTranslateAction] {
+        guard let active = turn, active.needsTranslation,
+              active.translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return flush()
+        }
+        let cleaned = active.original.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count > maxChars else { return flush() }
+        let pieces = splitUntranslatedText(cleaned, maxChars: maxChars)
+        guard pieces.count > 1 else { return flush() }
+        let following = followingSameLanguage
+        self.turn = nil
+        self.followingSameLanguage = nil
+        self.draft = nil
+        self.originalTail = ""
+        self.translationTail = ""
+        self.previousTranslatedTurn = nil
+        var actions: [LiveTranslateAction] = []
+        for (index, piece) in pieces.enumerated() {
+            let chunkID = index == 0 ? active.id : UUID()
+            actions.append(.commit(id: chunkID, date: active.date, original: piece, translated: ""))
+        }
+        if let following { actions.append(action(for: following, isDraft: false)) }
+        return actions
+    }
+
+    private func splitUntranslatedText(_ text: String, maxChars: Int) -> [String] {
+        let ends = sentenceEnds(text)
+        guard !ends.isEmpty else { return [text] }
+        var chunks: [String] = []
+        var start = text.startIndex
+        var lastBoundary: String.Index?
+        for end in ends {
+            let currentLen = text.distance(from: start, to: end)
+            if currentLen >= maxChars, let boundary = lastBoundary, boundary > start {
+                let segment = String(text[start..<boundary]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !segment.isEmpty { chunks.append(segment) }
+                start = boundary
+            }
+            if text.distance(from: start, to: end) >= maxChars {
+                let segment = String(text[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !segment.isEmpty { chunks.append(segment) }
+                start = end
+                lastBoundary = nil
+            } else {
+                lastBoundary = end
+            }
+        }
+        if start < text.endIndex {
+            let tail = String(text[start...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty { chunks.append(tail) }
+        }
+        return chunks.isEmpty ? [text] : chunks
     }
 
     private mutating func clearDraft() -> LiveTranslateAction? {
@@ -336,6 +401,9 @@ actor SonioxRealtimeClient: LiveTranslationStreaming {
     private let finishTimeout: Double
     private let catchUpDelay: Double
     private let reconnectDelayScale: Double
+    private let translationNudgeSeconds: Double
+    private let translationReconnectSeconds: Double
+    private let translationCheckInterval: Double
     private let onAction: @Sendable (LiveTranslateAction) -> Void
     private let onError: @Sendable (String, Bool) -> Void
     private var assembler: SonioxTurnAssembler
@@ -353,6 +421,10 @@ actor SonioxRealtimeClient: LiveTranslationStreaming {
     private var reconnectTask: Task<Void, Never>?
     private var finishTimer: Task<Void, Never>?
     private var ambiguityTimer: Task<Void, Never>?
+    private var translationWatchdogTask: Task<Void, Never>?
+    private var untranslatedSince: Date?
+    private var nudgeSentAt: Date?
+    private var lastTranslationProgressCount = 0
     private var pendingPCM = Data()
     private var sent: [SentRequest] = []
     private var sentAudioBytes = 0
@@ -368,6 +440,8 @@ actor SonioxRealtimeClient: LiveTranslationStreaming {
     init(config: SonioxRealtimeConfig, apiKey: String, dialer: any WebSocketDialing = URLSessionWebSocketDialer(),
          heartbeatInterval: Double = 5, finishTimeout: Double = 3.5, catchUpDelay: Double = 0.045,
          reconnectDelayScale: Double = 1,
+         translationNudgeSeconds: Double = 8, translationReconnectSeconds: Double = 6,
+         translationCheckInterval: Double = 1,
          onAction: @escaping @Sendable (LiveTranslateAction) -> Void,
          onError: @escaping @Sendable (String, Bool) -> Void) {
         self.config = config
@@ -377,6 +451,9 @@ actor SonioxRealtimeClient: LiveTranslationStreaming {
         self.finishTimeout = finishTimeout
         self.catchUpDelay = catchUpDelay
         self.reconnectDelayScale = reconnectDelayScale
+        self.translationNudgeSeconds = translationNudgeSeconds
+        self.translationReconnectSeconds = translationReconnectSeconds
+        self.translationCheckInterval = translationCheckInterval
         self.onAction = onAction
         self.onError = onError
         assembler = SonioxTurnAssembler(targetLanguage: config.targetLanguage)
@@ -604,6 +681,7 @@ actor SonioxRealtimeClient: LiveTranslationStreaming {
                 let actions = assembler.consume(tokens)
                 actions.forEach(onAction)
                 scheduleAmbiguousCommit(changed: !actions.isEmpty, id: id)
+                updateTranslationWatchdog(id: id)
                 recovered()
             }
             if response.finished == true {
@@ -639,11 +717,66 @@ actor SonioxRealtimeClient: LiveTranslationStreaming {
         onAction(.status("Soniox 连接已恢复。"))
     }
 
-    private func scheduleReconnect(id: UInt64, newStream: Bool = false) {
+    private func updateTranslationWatchdog(id: UInt64) {
+        guard id == connectionID, !stopped, !finishing else { return }
+        if assembler.translationProgressCount != lastTranslationProgressCount || assembler.pendingUntranslatedOriginalCount < 12 {
+            lastTranslationProgressCount = assembler.translationProgressCount
+            untranslatedSince = nil
+            nudgeSentAt = nil
+            translationWatchdogTask?.cancel()
+            translationWatchdogTask = nil
+            return
+        }
+        if untranslatedSince == nil {
+            untranslatedSince = Date()
+        }
+        guard translationWatchdogTask == nil else { return }
+        let checkInterval = max(0.05, translationCheckInterval)
+        translationWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(checkInterval))
+                guard !Task.isCancelled else { return }
+                await self?.checkTranslationStall(id: id)
+            }
+        }
+    }
+
+    private func checkTranslationStall(id: UInt64) async {
+        guard id == connectionID, !stopped, !finishing, ready else {
+            translationWatchdogTask?.cancel(); translationWatchdogTask = nil
+            return
+        }
+        guard assembler.pendingUntranslatedOriginalCount >= 12, let since = untranslatedSince else {
+            untranslatedSince = nil; nudgeSentAt = nil
+            translationWatchdogTask?.cancel(); translationWatchdogTask = nil
+            return
+        }
+        let now = Date()
+        if let nudged = nudgeSentAt {
+            if now.timeIntervalSince(nudged) >= translationReconnectSeconds {
+                onAction(.status("Soniox 译文暂时停滞，正在重建连接并补翻刚才内容…"))
+                scheduleReconnect(id: id, newStream: true, splitUntranslated: true)
+            }
+        } else if now.timeIntervalSince(since) >= translationNudgeSeconds {
+            nudgeSentAt = now
+            guard let conn = connection else {
+                scheduleReconnect(id: id, newStream: true, splitUntranslated: true)
+                return
+            }
+            do {
+                try await conn.send(.text("{\"type\":\"finalize\"}"))
+            } catch {
+                scheduleReconnect(id: id, newStream: true, splitUntranslated: true)
+            }
+        }
+    }
+
+    private func scheduleReconnect(id: UInt64, newStream: Bool = false, splitUntranslated: Bool = false) {
         guard id == connectionID, !stopped else { return }
         disconnect(code: .goingAway)
         if newStream || resumeInfo == nil {
-            assembler.flush().forEach(onAction)
+            let flushed = splitUntranslated ? assembler.flushSplittingUntranslated() : assembler.flush()
+            flushed.forEach(onAction)
             let offlinePCM = pendingPCM
             pendingPCM = Data()
             for request in sent {
@@ -679,6 +812,9 @@ actor SonioxRealtimeClient: LiveTranslationStreaming {
         flushTask?.cancel(); flushTask = nil
         heartbeatTask?.cancel(); heartbeatTask = nil
         ambiguityTimer?.cancel(); ambiguityTimer = nil
+        translationWatchdogTask?.cancel(); translationWatchdogTask = nil
+        untranslatedSince = nil
+        nudgeSentAt = nil
         reconnectTask?.cancel(); reconnectTask = nil
         connection?.close(code: code); connection = nil
     }

@@ -213,6 +213,10 @@ private struct WorkspaceView: View {
                 Image(systemName: "stethoscope").font(.system(size: 11))
             }.buttonStyle(.plain).help("导出故障记录").accessibilityLabel("导出故障记录")
             AppUpdateButton(model: model, updates: model.appUpdates)
+            Link(destination: URL(string: "https://github.com/oswin-creator/tingqiao-realtime-translation")!) {
+                Label("GitHub", systemImage: "arrow.up.right.square")
+                    .font(.system(size: 10)).foregroundStyle(Palette.muted)
+            }.help("打开听桥 GitHub 项目页手动下载或查看更新")
             Text("听桥 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")").font(.system(size: 11)).foregroundStyle(Palette.muted)
         }.foregroundStyle(Palette.muted).padding(.horizontal, layout.padding + 4).padding(.vertical, 7 + 4 * layout.density)
             .background(.ultraThinMaterial)
@@ -1450,6 +1454,11 @@ struct TranslationSettingsView: View {
                 })) {
                     ForEach(SeasonalEffectMode.allCases) { Text($0.title).tag($0) }
                 }.labelsHidden().fixedSize()
+            }
+            SettingsRow(title: "收音快捷键", detail: "全局静默开关") {
+                ShortcutRecorderControl(current: model.settings.toggleRecordingShortcut) { spec in
+                    model.updateToggleRecordingShortcut(spec)
+                }
             }
             separator
             VStack(alignment: .leading, spacing: 10) {

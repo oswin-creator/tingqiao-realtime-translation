@@ -21,6 +21,20 @@ import Foundation
         for command in ["EXTEND:", "EXTEND:361", "EXTEND:-2", "EXTEND:30:0", "ACK:30"] {
             check(BluetoothWire.timerExtendMinutes(command) == nil, "reject invalid timer command: \(command)")
         }
+        check(BluetoothWire.recordingAction("REC:TOGGLE") == "toggle", "accept REC:TOGGLE")
+        check(BluetoothWire.recordingAction("REC:START") == "start", "accept REC:START")
+        check(BluetoothWire.recordingAction("REC:STOP") == "stop", "accept REC:STOP")
+        for invalid in ["REC:", "REC:PAUSE", "EXTEND:10", ""] {
+            check(BluetoothWire.recordingAction(invalid) == nil, "reject invalid recording action: \(invalid)")
+        }
+        var shortcutSnap = snapshot
+        shortcutSnap.toggleShortcut = "⌥⌘R"
+        let shortcutPatch = BluetoothWire.update(previous: snapshot, latest: shortcutSnap, stream: stream, message: 8)
+        check(shortcutPatch?.kind == "patch" && shortcutPatch?.toggleShortcut == "⌥⌘R", "shortcut change produces a patch")
+        let defaultHotKey = HotKeySpec.defaultToggle
+        let encodedHotKey = try JSONEncoder().encode(defaultHotKey)
+        let decodedHotKey = try JSONDecoder().decode(HotKeySpec.self, from: encodedHotKey)
+        check(decodedHotKey == defaultHotKey && decodedHotKey.displayText == "⌥⌘R", "HotKeySpec round-trip and displayText")
         var timed = snapshot
         timed.timerEndAt = 1900
         timed.serverNow = 100

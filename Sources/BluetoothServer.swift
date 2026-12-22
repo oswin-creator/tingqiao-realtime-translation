@@ -39,6 +39,7 @@ final class BluetoothCaptionServer: NSObject, CBPeripheralManagerDelegate {
     var onState: ((String, Int) -> Void)?
     var onDiagnostic: ((String) -> Void)?
     var onTimerExtend: ((Int) -> Void)?
+    var onRecordingAction: ((String) -> Void)?
     var onPeers: (([BluetoothPeer]) -> Void)?
     var onAssistantRequest: ((AssistantRequest, @escaping (AssistantReply) -> Void) -> Void)?
     func refreshPeers() { queue.async { self.onPeers?(self.trust.peers) } }
@@ -152,6 +153,9 @@ final class BluetoothCaptionServer: NSObject, CBPeripheralManagerDelegate {
             } else if client.authorized, let minutes = BluetoothWire.timerExtendMinutes(command), let onTimerExtend {
                 peripheral.respond(to: request, withResult: .success)
                 onTimerExtend(minutes)
+            } else if client.authorized, let action = BluetoothWire.recordingAction(command), let onRecordingAction {
+                peripheral.respond(to: request, withResult: .success)
+                onRecordingAction(action)
             } else if client.authorized, let assistant = BluetoothWire.assistantRequest(command), let onAssistantRequest {
                 peripheral.respond(to: request, withResult: .success)
                 if client.assistantRequests.contains(assistant.id) { continue }

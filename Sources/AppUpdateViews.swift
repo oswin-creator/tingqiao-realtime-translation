@@ -65,7 +65,8 @@ private struct AppUpdateView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Text("来源：GitHub · oswin-creator").font(.system(size: 10)).foregroundStyle(Palette.muted)
+                Link("GitHub 项目页 ↗", destination: URL(string: "https://github.com/oswin-creator/tingqiao-realtime-translation/releases")!)
+                    .font(.system(size: 10)).foregroundStyle(Palette.accent)
                 Spacer()
                 Button(updates.downloading || updates.preparing ? "取消" : "关闭") { updates.cancel(); dismiss() }
                     .keyboardShortcut(.cancelAction).disabled(updates.restarting)

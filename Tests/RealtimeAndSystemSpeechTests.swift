@@ -173,6 +173,7 @@ struct RealtimeAndSystemSpeechTests {
         try await verifySonioxReconnect()
         try await verifySonioxHeartbeatTimeout()
         try await verifySonioxBufferLimit()
+        try await verifySonioxTranslationStallAutoHeal()
         try await verifySonioxTerminology()
         try verifyLiveTranslate38NestedSchema()
         try verifyVisionBasics()
@@ -635,6 +636,74 @@ struct RealtimeAndSystemSpeechTests {
         }
         check(chunks.allSatisfy { $0.count <= 3200 } && chunks.reduce(into: Data(), { $0.append($1) }) == recentPCM,
               "Soniox replays the latest 15 seconds in ordered binary chunks")
+    }
+
+    @MainActor
+    private static func verifySonioxTranslationStallAutoHeal() async throws {
+        let first = MockWebSocketConnection()
+        let second = MockWebSocketConnection()
+        second.onSend = { frame, socket in
+            if frame == .text("") { socket.pushText(["finished": true]) }
+        }
+        let dialer = MockWebSocketDialer(connections: [first, second])
+        let actions = SendableBox<LiveTranslateAction>()
+        let client = SonioxRealtimeClient(
+            config: .init(targetLanguage: .simplifiedChinese),
+            apiKey: "test-soniox-key",
+            dialer: dialer,
+            heartbeatInterval: 60,
+            finishTimeout: 0.5,
+            catchUpDelay: 0,
+            reconnectDelayScale: 0.05,
+            translationNudgeSeconds: 0.15,
+            translationReconnectSeconds: 0.15,
+            translationCheckInterval: 0.04,
+            onAction: { actions.append($0) },
+            onError: { _, _ in }
+        )
+        try await client.start()
+        // Push finalized multi-sentence Korean text (>120 chars) with ZERO translation tokens
+        let longKorean = "가설이 두 개 있는데 하나가 기각이 되면 어떡해? 뭐라고 얘기를 할 거야? 본인이 써 놓고도 본인이 뭘 가설로 삼았는지 모르면 어떡해? 10%면 통과했다고 할 수가 없잖아. 그럼 그걸 가지고 어떤 얘기를 할 수가 있어? 데이터 분석을 했는데 H2가 기각이 돼 버려서."
+        first.pushText([
+            "tokens": [
+                ["text": longKorean, "is_final": true, "translation_status": "original", "language": "ko"]
+            ]
+        ])
+        try await waitForSocket({
+            first.sentFrames.contains {
+                if case .text(let t) = $0 { return t.contains("\"finalize\"") }
+                return false
+            }
+        }, "Soniox sends finalize nudge when translation stalls")
+        try await waitForSocket({ dialer.requests.count == 2 && !second.sentFrames.isEmpty },
+                                "Soniox opens a fresh stream after translation remains stalled")
+        if case .text(let initText)? = second.sentFrames.first {
+            check(initText.contains("\"translation\"") && !initText.contains("\"reconnect\""),
+                  "Soniox stall recovery opens fresh stream with full translation config")
+        } else {
+            fatalError("FAIL: expected fresh configuration text frame on second connection")
+        }
+        let flushedCommits: [(String, String)] = actions.values.compactMap {
+            if case .commit(_, _, let orig, let trans) = $0 { return (orig, trans) }
+            return nil
+        }
+        check(flushedCommits.count >= 2 && flushedCommits.allSatisfy { !$0.0.isEmpty && $0.1.isEmpty },
+              "Soniox splits accumulated untranslated text into multiple clean commits for backfill")
+        // Verify new stream translates normally
+        second.pushText([
+            "tokens": [
+                ["text": "새 연결입니다.", "is_final": true, "translation_status": "original", "language": "ko"],
+                ["text": "这是新连接。", "is_final": true, "translation_status": "translation", "language": "zh"],
+                ["text": "<end>", "is_final": true]
+            ]
+        ])
+        try await waitForSocket({
+            actions.values.contains {
+                if case .commit(_, _, let orig, let trans) = $0 { return orig == "새 연결입니다." && trans == "这是新连接。" }
+                return false
+            }
+        }, "Soniox resumes translating on the fresh connection")
+        await client.stop()
     }
 
     private static func verifyLiveTranslate38NestedSchema() throws {

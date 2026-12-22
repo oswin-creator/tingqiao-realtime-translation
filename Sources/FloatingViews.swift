@@ -254,11 +254,12 @@ struct FloatingCaptions: View {
     }
 
     private func toolbar(wide: Bool) -> some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 6) {
             if wide {
                 Label("听桥字幕", systemImage: "waveform").font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Palette.ink).fixedSize()
             }
+            recordingButton(compact: !wide)
             Spacer(minLength: 0)
             if wide, !model.floatingFollowsLatest { followButton }
             SessionCountdown(model: model)
@@ -282,12 +283,44 @@ struct FloatingCaptions: View {
                                 Spacer()
                                 fontControls
                             }
+                            if model.settings.toggleRecordingShortcut.isEnabled {
+                                Text("快捷键 \(model.settings.toggleRecordingShortcut.displayText)")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(Palette.muted)
+                            }
                         }.padding(12).frame(width: 216)
                             .foregroundStyle(Palette.muted).font(.system(size: 11)).buttonStyle(.plain)
                     }
             }
         }.buttonStyle(.plain).foregroundStyle(Palette.muted).font(.system(size: 11))
             .padding(.leading, 68).padding(.trailing, 10).frame(height: 34)
+    }
+
+    private func recordingButton(compact: Bool) -> some View {
+        let active = model.isRunning
+        let shortcut = model.settings.toggleRecordingShortcut.displayText
+        return Button { model.toggleRecordingSilently() } label: {
+            HStack(spacing: 4) {
+                Image(systemName: active ? "stop.fill" : "play.fill")
+                    .font(.system(size: 9, weight: .semibold))
+                if !compact {
+                    Text(model.isStarting ? "准备…" : model.isStopping ? "停止…" : active ? "结束收音" : "开始收音")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                if !shortcut.isEmpty && !compact {
+                    Text(shortcut)
+                        .font(.system(size: 9, design: .monospaced))
+                        .opacity(0.75)
+                }
+            }
+            .foregroundStyle(active ? Color.white : Palette.accent)
+            .padding(.horizontal, compact ? 6 : 8).padding(.vertical, 3.5)
+            .background((active ? Palette.ink : Palette.accent.opacity(0.11)).opacity(max(0.35, model.settings.floatingOpacity)), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(model.isStarting || model.isStopping || model.installingAppleLanguage || model.downloadingWhisper)
+        .help((active ? "结束收音" : "开始收音") + (shortcut.isEmpty ? "" : "（\(shortcut)）"))
+        .accessibilityLabel(active ? "结束收音" : "开始收音")
     }
 
     @ViewBuilder private func captionContent(hasRoomForHistory: Bool) -> some View {
